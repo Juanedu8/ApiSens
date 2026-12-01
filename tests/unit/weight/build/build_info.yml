@@ -1,0 +1,59 @@
+cmake:
+  application:
+    configuration-dir: '/mnt/c/ApiSens/tests/unit/weight'
+    source-dir: '/mnt/c/ApiSens/tests/unit/weight'
+  board:
+    name: 'native_sim'
+    path:
+     - '/home/santiadar/zephyrproject/zephyr/boards/native/native_sim'
+    qualifiers: 'native/64'
+    revision: ''
+  devicetree:
+    bindings-dirs:
+     - '/home/santiadar/zephyrproject/zephyr/dts/bindings'
+    files:
+     - '/home/santiadar/zephyrproject/zephyr/boards/native/native_sim/native_sim_64.dts'
+    include-dirs:
+     - '/home/santiadar/zephyrproject/modules/hal/ambiq/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/atmel/include'
+     - '/home/santiadar/zephyrproject/modules/hal/bouffalolab/include'
+     - '/home/santiadar/zephyrproject/modules/hal/bouffalolab/include/zephyr'
+     - '/home/santiadar/zephyrproject/modules/hal/gigadevice/include'
+     - '/home/santiadar/zephyrproject/modules/hal/infineon/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/microchip/include'
+     - '/home/santiadar/zephyrproject/modules/hal/microchip/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/nuvoton/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/nxp/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/stm32/dts'
+     - '/home/santiadar/zephyrproject/modules/hal/ti/dts'
+     - '/home/santiadar/zephyrproject/zephyr/include'
+     - '/home/santiadar/zephyrproject/zephyr/include/zephyr'
+     - '/home/santiadar/zephyrproject/zephyr/dts/common'
+     - '/home/santiadar/zephyrproject/zephyr/dts/vendor'
+     - '/home/santiadar/zephyrproject/zephyr/dts/rx'
+     - '/home/santiadar/zephyrproject/zephyr/dts/x86'
+     - '/home/santiadar/zephyrproject/zephyr/dts/xtensa'
+     - '/home/santiadar/zephyrproject/zephyr/dts/sparc'
+     - '/home/santiadar/zephyrproject/zephyr/dts/riscv'
+     - '/home/santiadar/zephyrproject/zephyr/dts/posix'
+     - '/home/santiadar/zephyrproject/zephyr/dts/arm64'
+     - '/home/santiadar/zephyrproject/zephyr/dts/arm'
+     - '/home/santiadar/zephyrproject/zephyr/dts/arc'
+     - '/home/santiadar/zephyrproject/zephyr/dts'
+  kconfig:
+    files:
+     - '/home/santiadar/zephyrproject/zephyr/boards/native/native_sim/native_sim_64_defconfig'
+     - '/mnt/c/ApiSens/tests/unit/weight/prj.conf'
+    user-files:
+     - '/mnt/c/ApiSens/tests/unit/weight/prj.conf'
+  toolchain:
+    name: 'host'
+    path: ''
+  zephyr:
+    version: '4.4.99'
+    zephyr-base: '/home/santiadar/zephyrproject/zephyr'
+version: '0.1.0'
+west:
+  command: '/home/santiadar/zephyrproject/.venv/bin/west build -p always -b native_sim/native/64 -d build .'
+  topdir: '/mnt/c'
+  version: '1.5.0'

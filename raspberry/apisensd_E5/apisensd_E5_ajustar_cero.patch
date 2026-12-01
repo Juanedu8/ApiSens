@@ -1,0 +1,510 @@
+diff -ruN -x build apisens/linux/include/apisens/web_api.h apisens_e5/linux/include/apisens/web_api.h
+--- apisens/linux/include/apisens/web_api.h	2026-11-27 17:22:11.000000000 -0500
++++ apisens_e5/linux/include/apisens/web_api.h	2026-12-01 03:40:47.000000000 -0500
+@@ -18,6 +18,10 @@
+  *   POST /api/reset       confirm=BORRAR: factory reset (F9, RF-10); the poll loop
+  *                         deletes the user's data and exits, systemd restarts it
+  *                         in installation mode
++ *   GET  /api/tare        «Ajustar cero» (E5): what the weight node last said
++ *   POST /api/tare/start  confirm=VACIA: ask the node for a new zero (it checks
++ *                         the readings are steady before saving; k is kept)
++ *   POST /api/tare/cancel cancel it before the node saves
+  * Technician only (cookie): /api/events, /api/metrics and the "raw" detail of
+  * the self-test. Captive portal: a request whose Host is a name (a phone's
+  * connectivity check, redirected from port 80 on the AP) gets a 302 to the page.
+@@ -65,6 +69,25 @@
+ 	int64_t health_wall_ms;
+ };
+ 
++/* «Ajustar cero» (E5): the web asks, the poll loop talks to the weight node's
++ * /cal/zero over CoAPS and leaves here what the node last said.
++ */
++enum ap_tare_req { AP_TARE_REQ_NONE = 0, AP_TARE_REQ_START, AP_TARE_REQ_CANCEL };
++
++struct ap_live_tare {
++	enum ap_tare_req request; /* web -> poll loop, cleared when sent */
++	bool following;           /* a job was started: keep asking until it ends */
++	bool unconfirmed;         /* the last exchange got no answer: ask again */
++	bool have;                /* at least one status from the node */
++	int st;                   /* node state: 0 idle, 1 measuring, 2 saved, 3 unstable,
++				   * 4 cancelled, 5 failed; -1 = none yet */
++	unsigned id, n, need, max;
++	double sd, tr, sdx, trx;  /* uV */
++	double r0, prev, nw, k;   /* tare in use, before, measured; factor (uV, uV/kg) */
++	char note[128];           /* what the loop last did, for the page */
++	int64_t wall_ms;          /* when the node last answered */
++};
++
+ struct ap_live {
+ 	pthread_mutex_t mu;
+ 	char apiary[48], hive[48];
+@@ -83,6 +106,8 @@
+ 	struct ap_config cfg;        /* kit + user configuration in force */
+ 	/* factory reset (F9) */
+ 	bool reset;                  /* the web asked for it: the poll loop wipes and exits */
++	/* zero adjustment of the scale (E5) */
++	struct ap_live_tare tare;
+ };
+ 
+ struct ap_web {
+diff -ruN -x build apisens/linux/src/apisensd.c apisens_e5/linux/src/apisensd.c
+--- apisens/linux/src/apisensd.c	2026-11-27 17:45:00.000000000 -0500
++++ apisens_e5/linux/src/apisensd.c	2026-12-01 04:05:28.000000000 -0500
+@@ -349,6 +349,128 @@
+ 	}
+ }
+ 
++/* ---------- «Ajustar cero» (E5) ----------
++ * The web leaves a request in live.tare; here it goes to the weight node as
++ * PUT /cal/zero {"op": 1|0} over the same DTLS-PSK session as the readings (only
++ * a holder of the kit key can change the tare). While a job runs, every cycle
++ * asks GET /cal/zero. If an exchange gets no answer the job is "unconfirmed"
++ * and the next cycles keep asking: the node finishes the job on its own, so the
++ * answer after reconnecting says which tare is really in use.
++ */
++static const char *const tare_names[] = { "sin ajuste", "midiendo", "guardada", "inestable",
++					  "cancelada", "fallida" };
++
++/* Status map from the node into live.tare (mutex held by the caller) */
++static int tare_parse(const struct ap_acq_result *r, struct ap_live_tare *t)
++{
++	struct ap_cbor_item it[16];
++	size_t cnt;
++	double v;
++
++	if (r->status != AP_ACQ_RESPONSE || r->code_class != 2 ||
++	    ap_cbor_decode_map(r->payload, r->len, it, 16, &cnt) != AP_CBOR_OK ||
++	    ap_cbor_get_number(it, cnt, "st", &v) != 0) {
++		return -1;
++	}
++	t->st = (int)v;
++	t->id = ap_cbor_get_number(it, cnt, "id", &v) == 0 ? (unsigned)v : 0;
++	t->n = ap_cbor_get_number(it, cnt, "n", &v) == 0 ? (unsigned)v : 0;
++	t->need = ap_cbor_get_number(it, cnt, "need", &v) == 0 ? (unsigned)v : 0;
++	t->max = ap_cbor_get_number(it, cnt, "max", &v) == 0 ? (unsigned)v : 0;
++	t->sd = ap_cbor_get_number(it, cnt, "sd", &v) == 0 ? v : NAN;
++	t->tr = ap_cbor_get_number(it, cnt, "tr", &v) == 0 ? v : NAN;
++	t->sdx = ap_cbor_get_number(it, cnt, "sdx", &v) == 0 ? v : NAN;
++	t->trx = ap_cbor_get_number(it, cnt, "trx", &v) == 0 ? v : NAN;
++	t->r0 = ap_cbor_get_number(it, cnt, "r0", &v) == 0 ? v : NAN;
++	t->prev = ap_cbor_get_number(it, cnt, "prev", &v) == 0 ? v : NAN;
++	t->nw = ap_cbor_get_number(it, cnt, "new", &v) == 0 ? v : NAN;
++	t->k = ap_cbor_get_number(it, cnt, "k", &v) == 0 ? v : NAN;
++	t->have = true;
++	t->wall_ms = wall_ms();
++	return 0;
++}
++
++static void tare_step(struct ap_acq *acq, struct ap_store *db, const struct node *n)
++{
++	static const uint8_t start[] = { 0xA1, 0x62, 'o', 'p', 0x01 }, cancel[] = { 0xA1, 0x62, 'o', 'p', 0x00 };
++	struct ap_live_tare *t = &live.tare;
++	struct ap_acq_result r;
++	enum ap_tare_req req;
++	bool follow, asked, ok;
++	int st_before, rc;
++
++	if (n->addr[0] == '\0') {
++		return;
++	}
++	pthread_mutex_lock(&live.mu);
++	req = t->request;
++	t->request = AP_TARE_REQ_NONE;
++	follow = t->following;
++	st_before = t->have ? t->st : -1;
++	pthread_mutex_unlock(&live.mu);
++
++	if (req == AP_TARE_REQ_NONE && !follow) {
++		return;
++	}
++	/* While following, ask every other cycle (~10 s, one window on the node):
++	 * at every cycle, with /env/weight and the LED, the node's budget of 8
++	 * requests per 10 s answered 4.29 in the E5 tests.
++	 */
++	static unsigned skip;
++
++	if (req == AP_TARE_REQ_NONE && st_before != -1 && (skip++ % 2) != 0) {
++		return;
++	}
++	if (req != AP_TARE_REQ_NONE) {
++		rc = ap_acq_put_cbor(acq, n->addr, AP_ACQ_PORT_COAPS, "cal/zero",
++				     req == AP_TARE_REQ_START ? start : cancel, sizeof(start), TIMEOUT_MS, &r);
++		asked = true;
++		event(db, "weight", "tare", req == AP_TARE_REQ_START ? "ajuste de cero pedido desde la web"
++								  : "cancelacion del ajuste de cero pedida");
++	} else {
++		rc = ap_acq_get(acq, n->addr, AP_ACQ_PORT_COAPS, "cal/zero", TIMEOUT_MS, &r);
++		asked = false;
++	}
++
++	pthread_mutex_lock(&live.mu);
++	ok = rc == 0 && tare_parse(&r, t) == 0;
++	if (!ok) {
++		/* PUT sent but no answer: the node may have started; keep asking */
++		t->unconfirmed = true;
++		t->following = follow || req == AP_TARE_REQ_START;
++		snprintf(t->note, sizeof(t->note), "sin respuesta de la báscula (%s): se confirmará al reconectar",
++			 rc == 0 ? ap_acq_status_str(r.status) : "error local");
++	} else {
++		bool was_unconfirmed = t->unconfirmed;
++
++		t->unconfirmed = false;
++		t->following = t->st == 1;
++		snprintf(t->note, sizeof(t->note), "%s%s", was_unconfirmed ? "reconectado: " : "",
++			 t->st == 1 ? "la báscula está midiendo" : "respuesta de la báscula");
++	}
++	struct ap_live_tare now = *t;
++	pthread_mutex_unlock(&live.mu);
++
++	if (!ok) {
++		printf("weight tare: %s /cal/zero sin respuesta (%s)\n", asked ? "PUT" : "GET",
++		       rc == 0 ? ap_acq_status_str(r.status) : "error local");
++		return;
++	}
++	/* the first answer after apisensd starts only learns the tare in use: no event */
++	if (now.st >= 2 && (follow || asked) && now.st != st_before && st_before != -1) {
++		char d[160];
++
++		if (now.st == 2) {
++			snprintf(d, sizeof(d), "cero #%u guardado: r0 %.2f -> %.2f uV (k %.3f sin cambio)", now.id,
++				 now.prev, now.nw, now.k);
++		} else {
++			snprintf(d, sizeof(d), "cero #%u %s: se conserva r0 %.2f uV (ruido %.2f uV, tendencia %.2f uV)",
++				 now.id, now.st >= 0 && now.st < 6 ? tare_names[now.st] : "?", now.r0, now.sd, now.tr);
++		}
++		event(db, "weight", "tare", d);
++	}
++}
++
+ /* One log line every SUMMARY_S with what the readings used to say (F10) */
+ static void summary(double last_cycle_ms)
+ {
+@@ -486,6 +608,10 @@
+ 	}
+ 	live.cfg = cfg;
+ 	live.configured = ap_is_configured(flag);
++	live.tare.st = -1;
++	live.tare.following = true; /* ask once at start: which tare is in use, a job left running? */
++	live.tare.sd = live.tare.tr = live.tare.sdx = live.tare.trx = NAN;
++	live.tare.r0 = live.tare.prev = live.tare.nw = live.tare.k = NAN;
+ 	web.live = &live;
+ 	web.db_path = dbpath;
+ 	web.docroot = webdir;
+@@ -553,6 +679,9 @@
+ 		}
+ 
+ 		cycle(acq, db, nodes, AP_LIVE_NODES, &cfg);
++		if (!stop) {
++			tare_step(acq, db, &nodes[1]);
++		}
+ 		cms = (ap_web_now_mono_s() - c0) * 1000.0;
+ 		if (metrics_on) {
+ 			struct ap_metrics m;
+diff -ruN -x build apisens/linux/src/web_api.c apisens_e5/linux/src/web_api.c
+--- apisens/linux/src/web_api.c	2026-11-27 17:22:11.000000000 -0500
++++ apisens_e5/linux/src/web_api.c	2026-12-01 03:41:04.000000000 -0500
+@@ -776,6 +776,88 @@
+ 	json_reply(resp);
+ }
+ 
++/* ---------- «Ajustar cero» (E5) ---------- */
++
++static const char *tare_st_str(int st)
++{
++	static const char *const s[] = { "idle", "measuring", "saved", "unstable", "cancelled", "failed" };
++
++	return st >= 0 && st < 6 ? s[st] : "none";
++}
++
++static void tare_get(struct ap_web *w, struct ap_http_resp *resp)
++{
++	struct ap_live *l = w->live;
++	struct ap_live_tare *t = &l->tare;
++	struct ap_buf *b = &resp->body;
++
++	pthread_mutex_lock(&l->mu);
++	ap_buf_printf(b, "{\"pending\":");
++	ap_buf_json_str(b, t->request == AP_TARE_REQ_START ? "start"
++			   : t->request == AP_TARE_REQ_CANCEL ? "cancel" : "");
++	ap_buf_printf(b, ",\"following\":%s,\"unconfirmed\":%s,\"have\":%s,\"state\":",
++		      t->following ? "true" : "false", t->unconfirmed ? "true" : "false",
++		      t->have ? "true" : "false");
++	ap_buf_json_str(b, tare_st_str(t->have ? t->st : -1));
++	ap_buf_printf(b, ",\"id\":%u,\"windows\":%u,\"need\":%u,\"max\":%u", t->id, t->n, t->need, t->max);
++	num_or_null(b, "sd_uv", t->sd, "%.2f");
++	num_or_null(b, "trend_uv", t->tr, "%.2f");
++	num_or_null(b, "sd_max_uv", t->sdx, "%.2f");
++	num_or_null(b, "trend_max_uv", t->trx, "%.2f");
++	num_or_null(b, "r0_uv", t->r0, "%.2f");
++	num_or_null(b, "prev_uv", t->prev, "%.2f");
++	num_or_null(b, "new_uv", t->nw, "%.2f");
++	num_or_null(b, "k_uv_per_kg", t->k, "%.3f");
++	ap_buf_printf(b, ",\"note\":");
++	ap_buf_json_str(b, t->note);
++	ap_buf_printf(b, ",\"node_ms\":%lld,\"weight_installed\":%s}", (long long)t->wall_ms,
++		      l->n_nodes > 1 && l->nodes[1].addr[0] ? "true" : "false");
++	pthread_mutex_unlock(&l->mu);
++	json_reply(resp);
++}
++
++/* Only flags it: the poll loop owns the CoAP session. Starting needs the word
++ * VACIA, as the reset needs BORRAR: the page asks for it after the beekeeper
++ * confirms the platform is empty.
++ */
++static void tare_post(struct ap_web *w, const struct ap_http_req *req, struct ap_http_resp *resp,
++		      bool start)
++{
++	struct ap_live *l = w->live;
++	char word[16] = "";
++	bool busy;
++
++	if (start) {
++		(void)ap_http_query(req->body, "confirm", word, sizeof(word));
++		for (char *c = word; *c; c++) {
++			*c = (char)toupper((unsigned char)*c);
++		}
++		if (strcmp(word, "VACIA") != 0) {
++			json_error(resp, 400, "Confirme que la plataforma está vacía.");
++			return;
++		}
++	}
++	pthread_mutex_lock(&l->mu);
++	if (l->n_nodes < 2 || l->nodes[1].addr[0] == '\0') {
++		pthread_mutex_unlock(&l->mu);
++		json_error(resp, 409, "No hay báscula instalada.");
++		return;
++	}
++	busy = start && l->tare.following && l->tare.have && l->tare.st == 1;
++	if (!busy) {
++		l->tare.request = start ? AP_TARE_REQ_START : AP_TARE_REQ_CANCEL;
++		snprintf(l->tare.note, sizeof(l->tare.note), "%s",
++			 start ? "pedido enviado a la báscula" : "cancelación enviada a la báscula");
++	}
++	pthread_mutex_unlock(&l->mu);
++	if (busy) {
++		json_error(resp, 409, "Ya hay un ajuste de cero en curso.");
++		return;
++	}
++	ap_buf_printf(&resp->body, "{\"ok\":true}");
++	json_reply(resp);
++}
++
+ /* ---------- technician (F8) ---------- */
+ 
+ static void tech_get(struct ap_web *w, const struct ap_http_req *req, struct ap_http_resp *resp)
+@@ -858,6 +940,10 @@
+ 			tech_logout(w, req, resp);
+ 		} else if (strcmp(req->path, "/api/reset") == 0) {
+ 			reset_post(w, req, resp);
++		} else if (strcmp(req->path, "/api/tare/start") == 0) {
++			tare_post(w, req, resp, true);
++		} else if (strcmp(req->path, "/api/tare/cancel") == 0) {
++			tare_post(w, req, resp, false);
+ 		} else {
+ 			resp->status = 405;
+ 		}
+@@ -877,6 +963,8 @@
+ 		wifi_get(w, resp);
+ 	} else if (strcmp(req->path, "/api/tech") == 0) {
+ 		tech_get(w, req, resp);
++	} else if (strcmp(req->path, "/api/tare") == 0) {
++		tare_get(w, resp);
+ 	} else if (strcmp(req->path, "/api/metrics") == 0 || strcmp(req->path, "/api/events") == 0) {
+ 		if (!is_tech(w, req)) {
+ 			json_error(resp, 401, "Solo para el técnico: ingrese el PIN.");
+diff -ruN -x build apisens/linux/tests/test_web.c apisens_e5/linux/tests/test_web.c
+--- apisens/linux/tests/test_web.c	2026-11-27 17:23:28.000000000 -0500
++++ apisens_e5/linux/tests/test_web.c	2026-12-01 03:43:36.000000000 -0500
+@@ -213,6 +213,41 @@
+ 	live.reset = false;
+ }
+ 
++/* E5 «Ajustar cero»: the web only leaves a request for the poll loop */
++TEST(tare_request)
++{
++	struct ap_http_resp r;
++
++	live.tare.request = AP_TARE_REQ_NONE;
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=VACIA", &r), 409); /* no scale */
++	ap_buf_free(&r.body);
++	live.n_nodes = 2;
++	snprintf(live.nodes[1].addr, sizeof(live.nodes[1].addr), "fd00::1");
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\n", &r), 400); /* not confirmed */
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT(call("GET /api/tare/start HTTP/1.1\r\n\r\n", &r), 404); /* never by GET */
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_NONE);
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=vacia", &r), 200);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_START);
++	CHECK_EQ_INT(call("GET /api/tare HTTP/1.1\r\n\r\n", &r), 200);
++	CHECK(strstr(r.body.data, "\"pending\":\"start\"") != NULL);
++	ap_buf_free(&r.body);
++	live.tare.request = AP_TARE_REQ_NONE;
++	live.tare.following = true;
++	live.tare.have = true;
++	live.tare.st = 1; /* measuring: a second start is refused, cancel is taken */
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=VACIA", &r), 409);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT(call("POST /api/tare/cancel HTTP/1.1\r\n\r\n", &r), 200);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_CANCEL);
++	memset(&live.tare, 0, sizeof(live.tare));
++	live.nodes[1].addr[0] = '\0';
++	live.n_nodes = 0;
++}
++
+ int main(void)
+ {
+ 	int rc;
+@@ -248,6 +283,7 @@
+ 	RUN(alerts_only);
+ 	RUN(wifi_key_request);
+ 	RUN(factory_reset_request);
++	RUN(tare_request);
+ 	rc = MT_REPORT("U-10");
+ 	ap_store_close(web.db);
+ 	unlink(db);
+diff -ruN -x build apisens/linux/web/app.js apisens_e5/linux/web/app.js
+--- apisens/linux/web/app.js	2026-11-27 17:29:23.000000000 -0500
++++ apisens_e5/linux/web/app.js	2026-12-01 03:42:08.000000000 -0500
+@@ -201,6 +201,98 @@
+   $("#reopen").hidden = false;
+   $("#reopen").scrollIntoView({ behavior: "smooth" });
+ });
++// «Calibración de la báscula», paso 1 (E5): «Ajustar cero». The page only
++// asks; apisensd sends it to the weight node over CoAPS (PUT /cal/zero) and the
++// node checks the readings are steady (noise and trend over 10 s windows)
++// before saving the new tare. The factor k is never changed here.
++const ZERO_FAST_MS = 2000;
++let zeroTimer = null, zeroAsked = false;
++
++function grams(uv, k) {
++  return uv != null && k ? Math.abs(uv / k) * 1000 : null;
++}
++function zeroShow(part) {
++  for (const id of ["zero-idle", "zero-ask", "zero-run"]) $(`#${id}`).hidden = id !== part;
++}
++async function zeroPost(path, body) {
++  const r = await fetch(path, {
++    method: "POST", cache: "no-store",
++    headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body || "",
++  });
++  const j = await r.json().catch(() => ({}));
++  if (!r.ok) throw new Error(j.error || `Error ${r.status}`);
++  return j;
++}
++function renderZero(t) {
++  $("#scale").hidden = !t.weight_installed;
++  const running = t.pending === "start" || t.following;
++  const res = $("#zero-result");
++  if (running) {
++    zeroShow("zero-run");
++    const sd = grams(t.sd_uv, t.k_uv_per_kg), tr = grams(t.trend_uv, t.k_uv_per_kg);
++    const sdx = grams(t.sd_max_uv, t.k_uv_per_kg), trx = grams(t.trend_max_uv, t.k_uv_per_kg);
++    $("#zero-prog").max = t.max || 9;
++    $("#zero-prog").value = t.windows || 0;
++    let d;
++    if (t.pending === "start" || !t.have || t.state !== "measuring") d = "Enviando el pedido a la báscula…";
++    else if (t.windows < t.need) d = `Midiendo: ${t.windows * 10} s de al menos ${t.need * 10} s.`;
++    else d = `Esperando que se quede quieta: fluctuación ${sd.toFixed(0)} g (máx. ${sdx.toFixed(0)}), ` +
++      `deriva ${tr.toFixed(0)} g (máx. ${trx.toFixed(0)}). ${t.windows * 10} s de ${t.max * 10} s.`;
++    if (t.unconfirmed) d = "Se perdió la comunicación con la báscula. Al reconectar se confirma qué cero quedó.";
++    $("#zero-detail").textContent = d;
++    res.textContent = "";
++    return;
++  }
++  zeroShow(zeroAsked ? "zero-ask" : "zero-idle");
++  // Only a job followed during this visit shows its result (not one from before)
++  if (!zeroTimer || !t.have) return;
++  const k = t.k_uv_per_kg;
++  if (t.state === "saved") {
++    const moved = t.new_uv != null && t.prev_uv != null && k ? ((t.new_uv - t.prev_uv) / k) * 1000 : null;
++    res.textContent = "Cero ajustado y guardado en la báscula" +
++      (moved != null ? ` (se corrigió ${moved >= 0 ? "+" : ""}${moved.toFixed(0)} g).` : ".");
++    res.className = "ok-text";
++  } else if (t.state === "unstable") {
++    res.textContent = "La lectura no se quedó quieta: se conservó el cero anterior. Revise que nada toque la plataforma e intente de nuevo.";
++    res.className = "warn-text";
++  } else if (t.state === "cancelled") {
++    res.textContent = "Ajuste cancelado: se conservó el cero anterior.";
++    res.className = "";
++  } else if (t.state === "failed") {
++    res.textContent = "La báscula no pudo medir o guardar: se conservó el cero anterior.";
++    res.className = "warn-text";
++  }
++  zeroStop();
++}
++async function zeroRefresh() {
++  try { renderZero(await getJSON("api/tare")); } catch (e) { /* the status line already says it */ }
++}
++function zeroFast() {
++  if (!zeroTimer) zeroTimer = setInterval(zeroRefresh, ZERO_FAST_MS);
++}
++function zeroStop() {
++  if (zeroTimer) { clearInterval(zeroTimer); zeroTimer = null; }
++  zeroAsked = false;
++}
++$("#zero-btn").addEventListener("click", () => { zeroAsked = true; $("#zero-result").textContent = ""; zeroShow("zero-ask"); });
++$("#zero-no").addEventListener("click", () => { zeroAsked = false; zeroShow("zero-idle"); });
++$("#zero-yes").addEventListener("click", async () => {
++  try {
++    await zeroPost("api/tare/start", "confirm=VACIA");
++    zeroShow("zero-run");
++    $("#zero-detail").textContent = "Enviando el pedido a la báscula…";
++    zeroFast();
++  } catch (e) {
++    $("#zero-result").textContent = e.message;
++    zeroShow("zero-idle");
++  }
++});
++$("#zero-cancel").addEventListener("click", async () => {
++  try { await zeroPost("api/tare/cancel"); } catch (e) { $("#zero-result").textContent = e.message; }
++});
++zeroRefresh().then(() => { if (!$("#zero-run").hidden) zeroFast(); });
++setInterval(() => { if (!zeroTimer) zeroRefresh().then(() => { if (!$("#zero-run").hidden) zeroFast(); }); }, POLL_MS);
++
+ getJSON("api/wifi").then((w) => {
+   for (const e of document.querySelectorAll(".ssid")) e.textContent = w.ssid;
+ }).catch(() => {});
+diff -ruN -x build apisens/linux/web/index.html apisens_e5/linux/web/index.html
+--- apisens/linux/web/index.html	2026-11-27 17:27:42.000000000 -0500
++++ apisens_e5/linux/web/index.html	2026-12-01 03:42:14.000000000 -0500
+@@ -41,6 +41,24 @@
+     </article>
+   </section>
+ 
++  <!-- «Calibración de la báscula», paso 1 (E5): ajustar el cero -->
++  <section class="panel" id="scale" hidden>
++    <h2>Calibración de la báscula</h2>
++    <p class="muted" id="zero-intro">Si la báscula vacía no marca 0, ajuste el cero. El factor de calibración no cambia.</p>
++    <div class="actions" id="zero-idle"><button id="zero-btn" class="primary">Ajustar cero</button></div>
++    <div id="zero-ask" hidden>
++      <p><strong>¿La plataforma está vacía?</strong> Retire todo lo que tenga encima y no la toque durante el ajuste (de 30 s a 1 min y medio).</p>
++      <div class="actions"><button id="zero-yes" class="primary">Sí, está vacía</button> <button id="zero-no">No, cancelar</button></div>
++    </div>
++    <div id="zero-run" hidden aria-live="polite">
++      <p id="zero-title"><strong>Ajustando el cero…</strong></p>
++      <progress id="zero-prog" max="9" value="0"></progress>
++      <p class="muted" id="zero-detail"></p>
++      <div class="actions"><button id="zero-cancel">Cancelar</button></div>
++    </div>
++    <p id="zero-result" aria-live="polite"></p>
++  </section>
++
+   <section class="panel">
+     <div class="panel-head">
+       <h2>Cómo ha cambiado</h2>
+diff -ruN -x build apisens/linux/web/style.css apisens_e5/linux/web/style.css
+--- apisens/linux/web/style.css	2026-11-27 17:23:20.000000000 -0500
++++ apisens_e5/linux/web/style.css	2026-12-01 03:52:03.000000000 -0500
+@@ -144,3 +144,9 @@
+ .step.danger { border-color: var(--bad); }
+ .step ul, .step ol { margin: 8px 0; padding-left: 22px; }
+ button.primary.bad { background: var(--bad); border-color: var(--bad); }
++
++/* «Ajustar cero» (E5) */
++#zero-prog { width: 100%; height: 10px; }
++.ok-text { color: var(--ok); font-weight: 600; }
++.warn-text { color: var(--bad); font-weight: 600; }
++[hidden] { display: none !important; }

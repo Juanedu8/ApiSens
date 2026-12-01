@@ -1,0 +1,2 @@
+source ~/zephyrproject/.venv/bin/activate
+python -u /mnt/c/ApiSens/tools/agente/live2.py /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_F0:F5:BD:0E:E3:08-if00 /mnt/c/ApiSens/entrega/evidence/F2/2026-11-30_en_vivo.csv

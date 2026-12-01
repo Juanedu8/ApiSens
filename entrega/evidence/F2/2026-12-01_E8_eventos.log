@@ -1,0 +1,11 @@
+{"ok":true}"weight_max_kg":9
+Dec 01 10:01:31 Bernando apisensd[14413]: apisensd iniciado: Apiario de prueba / Maqueta, cada 5 s, nodos temp=[fd6a:f7a3:45ff:3c65:d25d:af48:a054:a798] peso=[fd6a:f7a3:45ff:3c65:ac08:dcf0:c656:2513],
+Dec 01 10:01:49 Bernando apisensd[14413]: EVENTO weight scale: referencia quitada (sin referencia activa)
+Dec 01 10:03:11 Bernando apisensd[14413]: EVENTO weight placed: Colmena colocada: aumento sostenido de 0.81 kg; use «Establecer nueva referencia»
+Dec 01 10:04:55 Bernando apisensd[14413]: EVENTO weight scale: aprendizaje de referencia iniciado (r0 -32.00 uV, k 335.054 uV/kg en uso)
+Dec 01 10:06:50 Bernando apisensd[14413]: EVENTO weight scale: referencia: Referencia establecida
+Dec 01 10:09:16 Bernando apisensd[14413]: EVENTO weight alert_raised: cambio brusco de peso: +0.528 kg desde 0.816 kg en menos de 30 s, mantenido 60 s (limite 0.50 kg)
+Dec 01 10:09:51 Bernando apisensd[14413]: EVENTO weight alert_cleared: cambio brusco de peso: volvio a 0.805 kg (cerca de 0.816 kg)
+Dec 01 10:11:38 Bernando apisensd[14413]: EVENTO apisensd config: ajustes desde la web: Apiario de prueba / Maqueta, temp 10.0-38.0 C, peso 0.50 kg en 60 s
+Dec 01 10:12:46 Bernando apisensd[14413]: EVENTO weight alert_raised: exceso de peso: 1.343 kg (limite 1.00 kg)
+Dec 01 10:13:36 Bernando apisensd[14413]: EVENTO weight alert_raised: cambio brusco de peso: +0.531 kg desde 0.812 kg en menos de 30 s, mantenido 60 s (limite 0.50 kg)

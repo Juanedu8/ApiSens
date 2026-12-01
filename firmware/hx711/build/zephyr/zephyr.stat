@@ -1,0 +1,100 @@
+ELF Header:
+  Magic:   7f 45 4c 46 01 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF32
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           RISC-V
+  Version:                           0x1
+  Entry point address:               0x40800294
+  Start of program headers:          52 (bytes into file)
+  Start of section headers:          1775008 (bytes into file)
+  Flags:                             0x1, RVC, soft-float ABI
+  Size of this header:               52 (bytes)
+  Size of program headers:           32 (bytes)
+  Number of program headers:         11
+  Size of section headers:           40 (bytes)
+  Number of section headers:         44
+  Section header string table index: 43
+
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .rtc.text         PROGBITS        50000000 00e884 000000 00   W  0   0  1
+  [ 2] .rtc.force_fast   PROGBITS        50000000 00e884 000000 00   W  0   0  1
+  [ 3] .rtc.force_slow   PROGBITS        50000000 00e884 000000 00   W  0   0  1
+  [ 4] .rtc_noinit       PROGBITS        50000000 00e884 000000 00   W  0   0  1
+  [ 5] .rtc_reserved     PROGBITS        50003ce0 00e884 000000 00   W  0   0  1
+  [ 6] .iram0.text       PROGBITS        40800000 000200 008e28 00  AX  0   0 256
+  [ 7] .loader.text      PROGBITS        40808e28 009028 000458 00  AX  0   0  2
+  [ 8] .iram0.text_end   NOBITS          40809280 009480 000000 00  WA  0   0  1
+  [ 9] .iram0.data       PROGBITS        40809280 00e884 000000 00   W  0   0  1
+  [10] .iram0.bss        NOBITS          40809280 009480 000010 00  WA  0   0  1
+  [11] .dram0.data       PROGBITS        40809290 009480 001344 00  WA  0   0  8
+  [12] .loader.data      PROGBITS        4080a5d4 00a7c4 0002dc 00   A  0   0  4
+  [13] sw_isr_table      PROGBITS        4080a8b0 00aaa0 000100 00  WA  0   0  4
+  [14] device_states     PROGBITS        4080a9b0 00aba0 000008 00  WA  0   0  1
+  [15] k_heap_area       PROGBITS        4080a9b8 00aba8 000014 00  WA  0   0  4
+  [16] .dram0.end        PROGBITS        4080a9cc 00e884 000000 00   W  0   0  1
+  [17] .dram0.noinit     NOBITS          4080a9d0 00abc0 002244 00  WA  0   0 16
+  [18] .dram0.bss        NOBITS          4080cc18 00abc0 000448 00  WA  0   0  8
+  [19] .last_ram_section PROGBITS        4080d060 00e884 000000 00   W  0   0  1
+  [20] .flash.align_text NOBITS          0000a9bc 00abbc 005644 00  WA  0   0  1
+  [21] .text             PROGBITS        42000000 00abc0 003410 00 WAX  0   0 16
+  [22] .flash.align_rom  NOBITS          00013410 00dfd0 00cbf0 00  WA  0   0  1
+  [23] .flash.rodata     PROGBITS        42800000 00dfd0 00079c 00   A  0   0 16
+  [24] initlevel         PROGBITS        4280079c 00e76c 000048 00   A  0   0  4
+  [25] device_area       PROGBITS        428007e4 00e7b4 000054 00   A  0   0  4
+  [26] device_api_area   PROGBITS        42800838 00e808 000054 00   A  0   0  4
+  [27] pmp_soc_regi[...] PROGBITS        4280088c 00e85c 000024 00   A  0   0  4
+  [28] tbss              NOBITS          428008b0 00e880 000004 00 WAT  0   0  4
+  [29] .flash.rodata_end PROGBITS        428008b0 00e880 000004 00   A  0   0 16
+  [30] .comment          PROGBITS        00000000 00e884 00001f 01  MS  0   0  1
+  [31] .debug_aranges    PROGBITS        00000000 00e8a8 002508 00      0   0  8
+  [32] .debug_info       PROGBITS        00000000 010db0 0dfb1e 00      0   0  1
+  [33] .debug_abbrev     PROGBITS        00000000 0f08ce 0168ef 00      0   0  1
+  [34] .debug_line       PROGBITS        00000000 1071bd 041abe 00      0   0  1
+  [35] .debug_frame      PROGBITS        00000000 148c7c 006a28 00      0   0  4
+  [36] .debug_str        PROGBITS        00000000 14f6a4 021584 01  MS  0   0  1
+  [37] .debug_line_str   PROGBITS        00000000 170c28 00610c 01  MS  0   0  1
+  [38] .debug_loclists   PROGBITS        00000000 176d34 019c3a 00      0   0  1
+  [39] .debug_rnglists   PROGBITS        00000000 19096e 00510f 00      0   0  1
+  [40] .riscv.attributes RISCV_ATTRIBUTE 00000000 195a7d 000060 00      0   0  1
+  [41] .symtab           SYMTAB          00000000 195ae0 00c5a0 10     42 910  4
+  [42] .strtab           STRTAB          00000000 1a2080 00f2f1 00      0   0  1
+  [43] .shstrtab         STRTAB          00000000 1b1371 00022f 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), p (processor specific)
+
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  RISCV_ATTRIBUT 0x195a7d 0x00000000 0x00000000 0x00060 0x00000 R   0x1
+  LOAD           0x000200 0x40800000 0x00000000 0x09280 0x09290 RWE 0x100
+  LOAD           0x009480 0x40809290 0x00009280 0x0173c 0x0173c RW  0x8
+  LOAD           0x000000 0x0000a9bc 0x0000a9bc 0x00000 0x05644 RW  0x1
+  LOAD           0x000000 0x4080a9d0 0x0000a9bc 0x00000 0x02244 RW  0x10
+  LOAD           0x000000 0x4080cc18 0x0000a9bc 0x00000 0x00448 RW  0x8
+  LOAD           0x00abc0 0x42000000 0x00010000 0x03410 0x03410 RWE 0x10
+  LOAD           0x000000 0x00013410 0x00013410 0x00000 0x0cbf0 RW  0x1
+  LOAD           0x00dfd0 0x42800000 0x00020000 0x008b4 0x008b4 RW  0x10
+  TLS            0x00e880 0x428008b0 0x000208b0 0x00000 0x00004 R   0x4
+  GNU_STACK      0x000000 0x00000000 0x00000000 0x00000 0x00000 RW  0x10
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .riscv.attributes 
+   01     .iram0.text .loader.text .iram0.text_end .iram0.bss 
+   02     .dram0.data .loader.data sw_isr_table device_states k_heap_area 
+   03     .flash.align_text 
+   04     .dram0.noinit 
+   05     .dram0.bss 
+   06     .text 
+   07     .flash.align_rom 
+   08     .flash.rodata initlevel device_area device_api_area pmp_soc_region_area .flash.rodata_end 
+   09     tbss 
+   10     

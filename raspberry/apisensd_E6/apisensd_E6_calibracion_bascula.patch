@@ -1,0 +1,2433 @@
+diff -ruN -x build apisens/linux/include/apisens/scale.h apisens_e6/linux/include/apisens/scale.h
+--- apisens/linux/include/apisens/scale.h	1969-12-31 19:00:00.000000000 -0500
++++ apisens_e6/linux/include/apisens/scale.h	2026-12-01 04:24:37.000000000 -0500
+@@ -0,0 +1,81 @@
++/* scale (E6): the arithmetic behind «Calibración de la báscula», with no I/O so
++ * it is unit-tested (U-12, tests/test_scale.c).
++ *
++ *  - ap_stab: steadiness of a stream of samples, the same rule as the node's
++ *    «Ajustar cero» (E5): samples are grouped in windows; the value is accepted
++ *    when the last `need` windows are each quiet (standard deviation <= sd_max)
++ *    and flat (max - min of their means <= trend_max). Gives up after max_win.
++ *  - calibration: factor and mass from raw readings (MASTER §5).
++ *  - ap_refmon: reference weight of the hive and the «cambio de peso» alert
++ *    measured against it; before there is a reference, the one-time «Colmena
++ *    colocada» hint.
++ */
++#ifndef APISENS_SCALE_H_
++#define APISENS_SCALE_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define AP_STAB_MAX_N   16 /* samples per window */
++#define AP_STAB_MAX_WIN 40
++
++struct ap_stab {
++	int win_n, need, max_win;
++	double sd_max, trend_max;
++	double buf[AP_STAB_MAX_N];
++	int n_buf;
++	double mean[AP_STAB_MAX_WIN], sd[AP_STAB_MAX_WIN];
++	int n_win;
++	double sd_worst, trend; /* of the last `need` windows (NAN before) */
++	double value;           /* accepted value: mean of their means */
++	int result;             /* 0 measuring, 1 stable, -1 gave up */
++};
++
++enum ap_stab_result { AP_STAB_MEASURING = 0, AP_STAB_STABLE = 1, AP_STAB_GAVE_UP = -1 };
++
++/* 0, or -1 for bad parameters (win_n, need, max_win out of range) */
++int ap_stab_init(struct ap_stab *s, int win_n, int need, int max_win, double sd_max,
++		 double trend_max);
++/* Add one new, valid sample. Returns the (possibly new) result. */
++int ap_stab_add(struct ap_stab *s, double x);
++
++/* k = (r_mass - r0) / m_kg; false if m_kg <= 0 or k ~ 0 */
++bool ap_scale_factor(double r0, double r_mass, double m_kg, double *k);
++/* kg = (r - r0) / k; false if k ~ 0 */
++bool ap_scale_mass(double r0, double k, double r, double *kg);
++
++/* Reference and alerts. Times are monotonic seconds. */
++struct ap_refmon {
++	bool have_ref;
++	double ref_kg;
++	bool placed_shown;   /* the «Colmena colocada» hint was given (persisted) */
++	/* before a reference */
++	bool have_base;
++	double base_kg;      /* lowest weight seen while waiting for the hive */
++	double above_since;  /* < 0: not above base + place_kg */
++	/* with a reference */
++	bool alert;          /* «cambio de peso» raised and not yet back in range */
++	double out_since;    /* < 0: inside the band */
++	double last_diff;
++};
++
++enum ap_ref_event { AP_REF_NONE = 0, AP_REF_PLACED, AP_REF_RAISED, AP_REF_CLEARED };
++
++struct ap_ref_params {
++	double dev_kg;       /* alert when |w - ref| > dev_kg ... */
++	double hold_s;       /* ... for hold_s seconds; back in range = |w - ref| <= rearm * dev_kg */
++	double rearm;        /* 0..1, hysteresis of the re-arm */
++	double place_kg;     /* «Colmena colocada»: w - base >= place_kg ... */
++	double place_hold_s; /* ... for place_hold_s seconds */
++};
++
++void ap_refmon_init(struct ap_refmon *m);
++/* Forget timers (after a pause: wizard, learning, missing data) */
++void ap_refmon_reset_timers(struct ap_refmon *m);
++/* New reference: clears the alert and the timers */
++void ap_refmon_set_ref(struct ap_refmon *m, double ref_kg);
++/* One fresh reading. Returns an event to log/show (at most one per call). */
++enum ap_ref_event ap_refmon_step(struct ap_refmon *m, const struct ap_ref_params *p, double now_s,
++				 double w_kg);
++
++#endif
+diff -ruN -x build apisens/linux/include/apisens/web_api.h apisens_e6/linux/include/apisens/web_api.h
+--- apisens/linux/include/apisens/web_api.h	2026-11-27 17:22:11.000000000 -0500
++++ apisens_e6/linux/include/apisens/web_api.h	2026-12-01 04:53:13.000000000 -0500
+@@ -18,6 +18,14 @@
+  *   POST /api/reset       confirm=BORRAR: factory reset (F9, RF-10); the poll loop
+  *                         deletes the user's data and exits, systemd restarts it
+  *                         in installation mode
++ *   GET  /api/tare        «Ajustar cero» (E5): what the weight node last said
++ *   POST /api/tare/start  confirm=VACIA: ask the node for a new zero (it checks
++ *                         the readings are steady before saving; k is kept)
++ *   POST /api/tare/cancel cancel it before the node saves
++ *   GET  /api/scale       «Calibración de la báscula» (E6): wizard state, rows, reference
++ *   POST /api/scale       action=usuario|desarrollador|referencia|next|verify|finish|save|
++ *                         retry|cancel|close|dismiss [mass_g=] [masses=546,687,806] [cal_g=806]
++ *   GET  /api/scale/report.csv  the last Modo Desarrollador run as CSV
+  * Technician only (cookie): /api/events, /api/metrics and the "raw" detail of
+  * the self-test. Captive portal: a request whose Host is a name (a phone's
+  * connectivity check, redirected from port 80 on the AP) gets a 302 to the page.
+@@ -65,6 +73,84 @@
+ 	int64_t health_wall_ms;
+ };
+ 
++/* «Ajustar cero» (E5): the web asks, the poll loop talks to the weight node's
++ * /cal/zero over CoAPS and leaves here what the node last said.
++ */
++enum ap_tare_req { AP_TARE_REQ_NONE = 0, AP_TARE_REQ_START, AP_TARE_REQ_CANCEL };
++
++struct ap_live_tare {
++	enum ap_tare_req request; /* web -> poll loop, cleared when sent */
++	bool following;           /* a job was started: keep asking until it ends */
++	bool unconfirmed;         /* the last exchange got no answer: ask again */
++	bool have;                /* at least one status from the node */
++	int st;                   /* node state: 0 idle, 1 measuring, 2 saved, 3 unstable,
++				   * 4 cancelled, 5 failed; -1 = none yet */
++	unsigned id, n, need, max;
++	double sd, tr, sdx, trx;  /* uV */
++	double r0, prev, nw, k;   /* tare in use, before, measured; factor (uV, uV/kg) */
++	char note[128];           /* what the loop last did, for the page */
++	int64_t wall_ms;          /* when the node last answered */
++};
++
++/* «Calibración de la báscula» (E6): the wizards (Modo Usuario, Modo
++ * Desarrollador, nueva referencia) run in the poll loop; the web reads this
++ * snapshot and leaves commands in cmd[] (see apisensd.c for the phases).
++ */
++#define AP_SCALE_ROWS 40
++
++struct ap_scale_row {
++	char kind;            /* 'c' calibration mass and 'v' verification (Usuario),
++			       * 'd' precision run (Desarrollador) */
++	double mass_g;
++	int cycle;
++	bool cal_mass;        /* this mass calibrated the scale */
++	double zero_g;        /* empty platform before placing */
++	double load_g;        /* with the mass (Usuario: estimated with the candidate) */
++	double ret_g;         /* empty again after removing it */
++	double err_g;         /* load - mass */
++	double shift_g;       /* ret - zero: how far the zero moved */
++	int64_t t_zero_ms, t_load_ms, t_ret_ms;
++	/* Modo Desarrollador diagnostics (uV, the calibration of the series) */
++	double zero_uv, load_uv, ret_uv;
++	double sd_uv, trend_uv;   /* worst window sd and spread of the cycle's three readings */
++	double r0_uv, k;          /* tare (uV) and factor (uV/kg) used */
++};
++
++struct ap_live_scale {
++	int mode;             /* 0 none, 1 usuario, 2 desarrollador, 3 referencia */
++	int phase;
++	char title[64];
++	char prompt[240];
++	char note[200];
++	bool measuring, paused, done;
++	int windows, max_windows, need;
++	double sd_g, trend_g, sd_max_g, trend_max_g, live_g;
++	/* calibration */
++	double act_r0, act_k;     /* in use on the node when the wizard started */
++	double cand_r0, cand_k;   /* candidate (Modo Usuario) */
++	double cal_mass_g, cur_mass_g;
++	int cur_cycle, cycles_per_mass;
++	double masses_g[6];
++	int n_masses, mass_idx;
++	int n_rows;
++	struct ap_scale_row rows[AP_SCALE_ROWS];
++	double ref_cand_kg;
++	int result;               /* 1 done/saved, -1 cancelled, -2 failed or not confirmed */
++	int64_t started_ms, finished_ms;
++	/* reference of the hive (persistent, E6) */
++	bool ref_have;
++	double ref_kg;
++	int64_t ref_wall_ms;
++	bool placed_hint;         /* «Colmena colocada» to show (once) */
++	bool ref_alert;
++	double ref_diff_kg;
++	double dev_kg, hold_s;    /* alert band and time in force (provisional) */
++	/* web -> poll loop */
++	char cmd[16];
++	double cmd_mass_g, cmd_cal_g;
++	char cmd_list[64];
++};
++
+ struct ap_live {
+ 	pthread_mutex_t mu;
+ 	char apiary[48], hive[48];
+@@ -83,6 +169,10 @@
+ 	struct ap_config cfg;        /* kit + user configuration in force */
+ 	/* factory reset (F9) */
+ 	bool reset;                  /* the web asked for it: the poll loop wipes and exits */
++	/* zero adjustment of the scale (E5) */
++	struct ap_live_tare tare;
++	/* calibration wizards and reference (E6) */
++	struct ap_live_scale scale;
+ };
+ 
+ struct ap_web {
+@@ -105,6 +195,9 @@
+ /* New Wi-Fi key acceptable for WPA2-PSK: 8-63 printable ASCII */
+ bool ap_web_wifi_key_ok(const char *key);
+ 
++/* E6: path of the last Modo Desarrollador report (apisensd.c) */
++const char *ap_scale_csv_path(void);
++
+ /* Monotonic seconds (same clock as the ap_live times) */
+ double ap_web_now_mono_s(void);
+ 
+diff -ruN -x build apisens/linux/Makefile apisens_e6/linux/Makefile
+--- apisens/linux/Makefile	2026-11-27 17:45:07.000000000 -0500
++++ apisens_e6/linux/Makefile	2026-12-01 04:25:10.000000000 -0500
+@@ -12,7 +12,7 @@
+ 
+ PURE     = src/cbor.c src/validate.c src/rules.c src/config.c src/http.c src/metrics.c
+ TESTS    = build/test_cbor build/test_validate build/test_rules build/test_config build/test_http \
+-	   build/test_metrics build/test_auth build/test_notify
++	   build/test_metrics build/test_auth build/test_notify build/test_scale
+ 
+ .PHONY: all test test-store test-web asan valgrind clean
+ all: build/apisensd
+@@ -32,6 +32,8 @@
+ 	$(CC) $(CFLAGS) -Itests $^ -o $@ $(LDLIBS)
+ build/test_notify: tests/test_notify.c src/notify.c | build
+ 	$(CC) $(CFLAGS) -Itests $^ -o $@ $(LDLIBS)
++build/test_scale: tests/test_scale.c src/scale.c | build
++	$(CC) $(CFLAGS) -Itests $^ -o $@ $(LDLIBS)
+ build/test_auth: tests/test_auth.c src/auth.c | build
+ 	$(CC) $(CFLAGS) -Itests $^ -o $@ $(LDLIBS)
+ build/test_http: tests/test_http.c src/http.c | build
+@@ -41,7 +43,7 @@
+ COAP_LIBS   := $(shell pkg-config --libs libcoap-3-openssl 2>/dev/null)
+ 
+ DAEMON_SRC = src/apisensd.c src/acq.c src/cbor.c src/validate.c src/rules.c src/config.c \
+-	     src/store.c src/http.c src/web_api.c src/metrics.c src/auth.c src/notify.c
++	     src/store.c src/http.c src/web_api.c src/metrics.c src/auth.c src/notify.c src/scale.c
+ 
+ # apisensd: needs libcoap3-dev and libsqlite3-dev
+ build/apisensd: $(DAEMON_SRC) | build
+@@ -57,7 +59,7 @@
+ 
+ # U-10 (web routes) needs libsqlite3-dev too
+ build/test_web: tests/test_web.c src/web_api.c src/store.c src/http.c src/auth.c src/config.c \
+-		src/validate.c src/metrics.c | build
++		src/validate.c src/metrics.c src/scale.c | build
+ 	$(CC) $(CFLAGS) -pthread -Itests $^ -o $@ $(LDLIBS) -lsqlite3
+ 
+ test-web: build/test_web
+diff -ruN -x build apisens/linux/src/apisensd.c apisens_e6/linux/src/apisensd.c
+--- apisens/linux/src/apisensd.c	2026-11-27 17:45:00.000000000 -0500
++++ apisens_e6/linux/src/apisensd.c	2026-12-01 06:02:15.489112896 -0500
+@@ -33,6 +33,7 @@
+ #include "apisens/http.h"
+ #include "apisens/notify.h"
+ #include "apisens/rules.h"
++#include "apisens/scale.h"
+ #include "apisens/store.h"
+ #include "apisens/validate.h"
+ #include "apisens/web_api.h"
+@@ -275,56 +276,74 @@
+ 	pthread_mutex_unlock(&live.mu);
+ }
+ 
+-static void cycle(struct ap_acq *acq, struct ap_store *db, struct node *nodes, size_t nn,
+-		  const struct ap_config *cfg)
++/* E6: the weight node's reading is handed to the scale logic (wizards,
++ * reference and its alert), defined further down.
++ */
++static void scale_on_weight(struct ap_store *db, struct node *n, bool ok, double v, uint32_t max_age,
++			    double now_s);
++static bool scale_fast(void);
++
++/* One node: GET its value, store it, run its rules, keep its LED and health.
++ * For the weight node the rules are the scale's (reference band, E6); while a
++ * calibration wizard measures, only /env/weight is asked (no LED, no health)
++ * so the node's budget of 8 requests per 10 s is never exceeded.
++ */
++static void poll_one(struct ap_acq *acq, struct ap_store *db, struct node *n, int i,
++		     const struct ap_config *cfg)
+ {
+-	for (size_t i = 0; i < nn && !stop; i++) {
+-		struct node *n = &nodes[i];
+-		double v = NAN;
+-		uint32_t max_age = 0;
+-		char why[96] = "";
+-		double now_s = mono_ms() / 1000.0;
+-		enum ap_resp resp;
++	double v = NAN;
++	uint32_t max_age = 0;
++	char why[96] = "";
++	double now_s = mono_ms() / 1000.0;
++	enum ap_resp resp;
++	bool weight = strcmp(n->kind, "weight") == 0;
++	bool quiet = weight && scale_fast();
+ 
+-		if (n->addr[0] == '\0') {
+-			continue;
++	if (n->addr[0] == '\0') {
++		return;
++	}
++	resp = poll_node(acq, n, &v, &max_age, why, sizeof(why));
++	if (ap_node_update(&n->health, resp, now_s, cfg->timeout_limit)) {
++		char d[128];
++
++		snprintf(d, sizeof(d), "%s (%s)", ap_node_state_str(n->health.state),
++			 resp == AP_RESP_OK ? "dato valido" : why);
++		event(db, n->kind, "node_state", d);
++	}
++	if (resp != AP_RESP_OK) {
++		if (verbose) {
++			printf("%s sin dato: %s\n", n->kind, why);
+ 		}
+-		resp = poll_node(acq, n, &v, &max_age, why, sizeof(why));
+-		if (ap_node_update(&n->health, resp, now_s, cfg->timeout_limit)) {
+-			char d[128];
+-
+-			snprintf(d, sizeof(d), "%s (%s)", ap_node_state_str(n->health.state),
+-				 resp == AP_RESP_OK ? "dato valido" : why);
+-			event(db, n->kind, "node_state", d);
+-		}
+-		if (resp != AP_RESP_OK) {
+-			if (verbose) {
+-				printf("%s sin dato: %s\n", n->kind, why);
+-			}
+-			publish((int)i, n, false, 0, 0, now_s, why);
+-			if (resp != AP_RESP_TIMEOUT) {
+-				sync_led(acq, db, n, now_s); /* reachable: keep its LED right */
+-				poll_health(acq, db, (int)i, n, now_s);
+-			}
+-			continue;
++		if (weight) {
++			scale_on_weight(db, n, false, NAN, 0, now_s);
+ 		}
++		publish(i, n, false, 0, 0, now_s, why);
++		if (resp != AP_RESP_TIMEOUT && !quiet) {
++			sync_led(acq, db, n, now_s); /* reachable: keep its LED right */
++			poll_health(acq, db, i, n, now_s);
++		}
++		return;
++	}
+ 
+-		struct ap_reading_row row = { 0 };
++	struct ap_reading_row row = { 0 };
+ 
+-		snprintf(row.node, sizeof(row.node), "%s", n->addr);
+-		snprintf(row.kind, sizeof(row.kind), "%s", n->kind);
+-		snprintf(row.boot_id, sizeof(row.boot_id), "%s", boot_id);
+-		row.value = v;
+-		row.max_age_s = max_age;
+-		row.mono_ms = mono_ms();
+-		row.wall_ms = ap_store_next_wall_ms(db, wall_ms());
+-		if (ap_store_add_reading(db, &row) != 0) {
+-			printf("ERROR no se pudo guardar la lectura de %s\n", n->kind);
+-		}
+-		if (verbose) {
+-			printf("%s %.3f %s (Max-Age %u s)\n", n->kind, v, n->unit, max_age);
+-		}
++	snprintf(row.node, sizeof(row.node), "%s", n->addr);
++	snprintf(row.kind, sizeof(row.kind), "%s", n->kind);
++	snprintf(row.boot_id, sizeof(row.boot_id), "%s", boot_id);
++	row.value = v;
++	row.max_age_s = max_age;
++	row.mono_ms = mono_ms();
++	row.wall_ms = ap_store_next_wall_ms(db, wall_ms());
++	if (ap_store_add_reading(db, &row) != 0) {
++		printf("ERROR no se pudo guardar la lectura de %s\n", n->kind);
++	}
++	if (verbose) {
++		printf("%s %.3f %s (Max-Age %u s)\n", n->kind, v, n->unit, max_age);
++	}
+ 
++	if (weight) {
++		scale_on_weight(db, n, true, v, max_age, now_s);
++	} else {
+ 		for (int k = 0; k < n->n_rules; k++) {
+ 			enum ap_rule_change chg;
+ 			char d[128];
+@@ -333,22 +352,937 @@
+ 			    chg == AP_ALERT_NONE) {
+ 				continue;
+ 			}
+-			if (n->rules[k].type == AP_RULE_RATE) {
+-				snprintf(d, sizeof(d), "%s: cambio %+.3f %s en %.0f s (limite %.3f)",
+-					 n->rule_name[k], n->rstate[k].last_change, n->unit,
+-					 n->rules[k].window_s, n->rules[k].limit);
+-			} else {
+-				snprintf(d, sizeof(d), "%s: %.3f %s (limite %.3f)", n->rule_name[k], v,
+-					 n->unit, n->rules[k].limit);
+-			}
++			snprintf(d, sizeof(d), "%s: %.3f %s (limite %.3f)", n->rule_name[k], v, n->unit,
++				 n->rules[k].limit);
+ 			event(db, n->kind, chg == AP_ALERT_RAISED ? "alert_raised" : "alert_cleared", d);
+ 		}
++	}
++	if (!quiet) {
+ 		sync_led(acq, db, n, now_s);
+-		publish((int)i, n, true, v, max_age, now_s, NULL);
+-		poll_health(acq, db, (int)i, n, now_s);
+ 	}
++	publish(i, n, true, v, max_age, now_s, NULL);
++	if (!quiet) {
++		poll_health(acq, db, i, n, now_s);
++	}
++}
++/* ---------- «Ajustar cero» (E5) ----------
++ * The web leaves a request in live.tare; here it goes to the weight node as
++ * PUT /cal/zero {"op": 1|0} over the same DTLS-PSK session as the readings (only
++ * a holder of the kit key can change the tare). While a job runs, every cycle
++ * asks GET /cal/zero. If an exchange gets no answer the job is "unconfirmed"
++ * and the next cycles keep asking: the node finishes the job on its own, so the
++ * answer after reconnecting says which tare is really in use.
++ */
++static const char *const tare_names[] = { "sin ajuste", "midiendo", "guardada", "inestable",
++					  "cancelada", "fallida" };
++
++/* Status map from the node into live.tare (mutex held by the caller) */
++static int tare_parse(const struct ap_acq_result *r, struct ap_live_tare *t)
++{
++	struct ap_cbor_item it[16];
++	size_t cnt;
++	double v;
++
++	if (r->status != AP_ACQ_RESPONSE || r->code_class != 2 ||
++	    ap_cbor_decode_map(r->payload, r->len, it, 16, &cnt) != AP_CBOR_OK ||
++	    ap_cbor_get_number(it, cnt, "st", &v) != 0) {
++		return -1;
++	}
++	t->st = (int)v;
++	t->id = ap_cbor_get_number(it, cnt, "id", &v) == 0 ? (unsigned)v : 0;
++	t->n = ap_cbor_get_number(it, cnt, "n", &v) == 0 ? (unsigned)v : 0;
++	t->need = ap_cbor_get_number(it, cnt, "need", &v) == 0 ? (unsigned)v : 0;
++	t->max = ap_cbor_get_number(it, cnt, "max", &v) == 0 ? (unsigned)v : 0;
++	t->sd = ap_cbor_get_number(it, cnt, "sd", &v) == 0 ? v : NAN;
++	t->tr = ap_cbor_get_number(it, cnt, "tr", &v) == 0 ? v : NAN;
++	t->sdx = ap_cbor_get_number(it, cnt, "sdx", &v) == 0 ? v : NAN;
++	t->trx = ap_cbor_get_number(it, cnt, "trx", &v) == 0 ? v : NAN;
++	t->r0 = ap_cbor_get_number(it, cnt, "r0", &v) == 0 ? v : NAN;
++	t->prev = ap_cbor_get_number(it, cnt, "prev", &v) == 0 ? v : NAN;
++	t->nw = ap_cbor_get_number(it, cnt, "new", &v) == 0 ? v : NAN;
++	t->k = ap_cbor_get_number(it, cnt, "k", &v) == 0 ? v : NAN;
++	t->have = true;
++	t->wall_ms = wall_ms();
++	return 0;
++}
++
++static void tare_step(struct ap_acq *acq, struct ap_store *db, const struct node *n)
++{
++	static const uint8_t start[] = { 0xA1, 0x62, 'o', 'p', 0x01 }, cancel[] = { 0xA1, 0x62, 'o', 'p', 0x00 };
++	struct ap_live_tare *t = &live.tare;
++	struct ap_acq_result r;
++	enum ap_tare_req req;
++	bool follow, asked, ok;
++	int st_before, rc;
++
++	if (n->addr[0] == '\0') {
++		return;
++	}
++	pthread_mutex_lock(&live.mu);
++	req = t->request;
++	t->request = AP_TARE_REQ_NONE;
++	follow = t->following;
++	st_before = t->have ? t->st : -1;
++	pthread_mutex_unlock(&live.mu);
++
++	if (req == AP_TARE_REQ_NONE && !follow) {
++		return;
++	}
++	/* While following, ask every other cycle (~10 s, one window on the node):
++	 * at every cycle, with /env/weight and the LED, the node's budget of 8
++	 * requests per 10 s answered 4.29 in the E5 tests.
++	 */
++	static unsigned skip;
++
++	if (req == AP_TARE_REQ_NONE && st_before != -1 && (skip++ % 2) != 0) {
++		return;
++	}
++	if (req != AP_TARE_REQ_NONE) {
++		rc = ap_acq_put_cbor(acq, n->addr, AP_ACQ_PORT_COAPS, "cal/zero",
++				     req == AP_TARE_REQ_START ? start : cancel, sizeof(start), TIMEOUT_MS, &r);
++		asked = true;
++		event(db, "weight", "tare", req == AP_TARE_REQ_START ? "ajuste de cero pedido desde la web"
++								  : "cancelacion del ajuste de cero pedida");
++	} else {
++		rc = ap_acq_get(acq, n->addr, AP_ACQ_PORT_COAPS, "cal/zero", TIMEOUT_MS, &r);
++		asked = false;
++	}
++
++	pthread_mutex_lock(&live.mu);
++	ok = rc == 0 && tare_parse(&r, t) == 0;
++	if (!ok) {
++		/* PUT sent but no answer: the node may have started; keep asking */
++		t->unconfirmed = true;
++		t->following = follow || req == AP_TARE_REQ_START;
++		snprintf(t->note, sizeof(t->note), "sin respuesta de la báscula (%s): se confirmará al reconectar",
++			 rc == 0 ? ap_acq_status_str(r.status) : "error local");
++	} else {
++		bool was_unconfirmed = t->unconfirmed;
++
++		t->unconfirmed = false;
++		t->following = t->st == 1;
++		snprintf(t->note, sizeof(t->note), "%s%s", was_unconfirmed ? "reconectado: " : "",
++			 t->st == 1 ? "la báscula está midiendo" : "respuesta de la báscula");
++	}
++	struct ap_live_tare now = *t;
++	pthread_mutex_unlock(&live.mu);
++
++	if (!ok) {
++		printf("weight tare: %s /cal/zero sin respuesta (%s)\n", asked ? "PUT" : "GET",
++		       rc == 0 ? ap_acq_status_str(r.status) : "error local");
++		return;
++	}
++	/* the first answer after apisensd starts only learns the tare in use: no event */
++	if (now.st >= 2 && (follow || asked) && now.st != st_before && st_before != -1) {
++		char d[160];
++
++		if (now.st == 2) {
++			snprintf(d, sizeof(d), "cero #%u guardado: r0 %.2f -> %.2f uV (k %.3f sin cambio)", now.id,
++				 now.prev, now.nw, now.k);
++		} else {
++			snprintf(d, sizeof(d), "cero #%u %s: se conserva r0 %.2f uV (ruido %.2f uV, tendencia %.2f uV)",
++				 now.id, now.st >= 0 && now.st < 6 ? tare_names[now.st] : "?", now.r0, now.sd, now.tr);
++		}
++		event(db, "weight", "tare", d);
++	}
++}
++
++/* ---------- «Calibración de la báscula» (E6) ----------
++ * Three wizards run here, in the poll loop, so a reload of the page or a second
++ * phone sees the same state: Modo Usuario (new tare and factor, verification,
++ * save both on the node), Modo Desarrollador (precision run with the saved
++ * calibration, 5 cycles per mass) and «Establecer nueva referencia» (weight of
++ * the hive to compare against). Every measurement waits for steadiness with the
++ * rule of «Ajustar cero» (E5): windows of SCALE_WIN_N fresh readings (one every
++ * SCALE_FAST_S: 10 s), the last SCALE_NEED quiet (sd) and flat (spread of the
++ * means). Only readings the node took at most 1 s before (Max-Age >= 59) count,
++ * and each poll gives a new one. While a wizard measures, only /env/weight is
++ * asked, every 2 s: 5 requests per 10 s, under the node's limit of 8.
++ * The calibration math works on raw uV, rebuilt from the calibrated weight with
++ * the tare and factor the node reported at the start (r = w * k + r0).
++ */
++#define SCALE_FAST_S        2.0
++#define SCALE_WIN_N         5
++#define SCALE_NEED          3
++#define SCALE_MAX_WIN       9     /* 90 s */
++#define SCALE_REF_MAX_WIN   18    /* 3 min for the hive */
++#define SCALE_SD_MAX_UV     2.0
++#define SCALE_TREND_MAX_UV  1.5
++#define SCALE_STALE_S       20.0  /* no fresh reading for this long: pause */
++#define SCALE_FRESH_MAXAGE  59
++#define SCALE_CYCLES_DEV    5
++#define SCALE_CYCLES_USER   2
++/* sanity checks of each step (provisional): an «empty» reading beyond EMPTY_TOL_G,
++ * or a mass read more than MASS_TOL off, means the platform was not as asked */
++#define SCALE_EMPTY_TOL_G   100.0
++#define SCALE_MASS_TOL      0.5   /* calibration step: the factor in use may be off */
++#define SCALE_CHECK_TOL     0.15  /* checks and precision run: 4 of 5 «546 g» cycles were the 687 g mass (E6) */
++/* provisional until the real hive and base are tested (E6) */
++#define REF_PLACE_KG        0.5
++#define REF_PLACE_HOLD_S    20.0
++#define REF_REARM           0.8
++
++enum sc_phase {
++	SC_IDLE = 0,
++	U_ASK_EMPTY, U_MEAS_EMPTY, U_INPUT_MASS, U_MEAS_MASS, U_VERIFY_MENU,
++	V_ASK_EMPTY, V_MEAS_EMPTY, V_ASK_PLACE, V_MEAS_LOAD, V_ASK_REMOVE, V_MEAS_RETURN,
++	U_REVIEW, U_SAVING,
++	D_ASK_EMPTY, D_MEAS_ZERO, D_ASK_PLACE, D_MEAS_LOAD, D_ASK_REMOVE, D_MEAS_RETURN,
++	R_ASK, R_LEARN, R_REVIEW,
++	SC_PAUSED, SC_DONE,
++};
++
++static struct {
++	struct ap_live_scale s;     /* what the web sees (published under live.mu) */
++	struct ap_stab stab;
++	struct ap_refmon ref;
++	struct ap_scale_row cur;    /* row being measured */
++	double last_fresh_s;        /* last fresh weight reading (monotonic s) */
++	double measure_since_s;
++	int resume_phase;           /* where «Repetir» goes back to */
++	bool save_unconfirmed;
++	char ref_path[600];
++	char csv_path[600];
++} sc;
++
++static bool sc_measuring_phase(int p)
++{
++	return p == U_MEAS_EMPTY || p == U_MEAS_MASS || p == V_MEAS_EMPTY || p == V_MEAS_LOAD ||
++	       p == V_MEAS_RETURN || p == D_MEAS_ZERO || p == D_MEAS_LOAD || p == D_MEAS_RETURN ||
++	       p == R_LEARN;
++}
++
++static bool scale_fast(void)
++{
++	return sc.s.mode != 0 && sc_measuring_phase(sc.s.phase);
++}
++
++/* web snapshot: everything but the command fields, which the web writes */
++static void sc_publish(void)
++{
++	pthread_mutex_lock(&live.mu);
++	char cmd[16], list[64];
++	double m = live.scale.cmd_mass_g, cg = live.scale.cmd_cal_g;
++
++	memcpy(cmd, live.scale.cmd, sizeof(cmd));
++	memcpy(list, live.scale.cmd_list, sizeof(list));
++	live.scale = sc.s;
++	memcpy(live.scale.cmd, cmd, sizeof(cmd));
++	memcpy(live.scale.cmd_list, list, sizeof(list));
++	live.scale.cmd_mass_g = m;
++	live.scale.cmd_cal_g = cg;
++	pthread_mutex_unlock(&live.mu);
++}
++
++static void sc_say(const char *title, const char *prompt)
++{
++	snprintf(sc.s.title, sizeof(sc.s.title), "%s", title);
++	snprintf(sc.s.prompt, sizeof(sc.s.prompt), "%s", prompt);
++}
++
++static void sc_go(int phase)
++{
++	sc.s.phase = phase;
++	sc.s.measuring = sc_measuring_phase(phase);
++	sc.s.paused = phase == SC_PAUSED;
++	sc.s.done = phase == SC_DONE;
++	if (sc.s.measuring) {
++		double k = fabs(sc.s.act_k);
++		bool kg = sc.s.mode == 3;
++
++		ap_stab_init(&sc.stab, SCALE_WIN_N, SCALE_NEED, kg ? SCALE_REF_MAX_WIN : SCALE_MAX_WIN,
++			     kg ? SCALE_SD_MAX_UV / k : SCALE_SD_MAX_UV,
++			     kg ? SCALE_TREND_MAX_UV / k : SCALE_TREND_MAX_UV);
++		sc.s.windows = 0;
++		sc.s.need = SCALE_NEED;
++		sc.s.max_windows = kg ? SCALE_REF_MAX_WIN : SCALE_MAX_WIN;
++		sc.s.sd_g = sc.s.trend_g = NAN;
++		sc.s.sd_max_g = SCALE_SD_MAX_UV / k * 1000;
++		sc.s.trend_max_g = SCALE_TREND_MAX_UV / k * 1000;
++		sc.measure_since_s = mono_ms() / 1000.0;
++	}
++}
++
++static void sc_finish(struct ap_store *db, int result, const char *title, const char *prompt)
++{
++	char d[200];
++
++	sc.s.result = result;
++	sc.s.finished_ms = wall_ms();
++	sc_say(title, prompt);
++	sc_go(SC_DONE);
++	snprintf(d, sizeof(d), "%s: %s", sc.s.mode == 1 ? "Modo Usuario" : sc.s.mode == 2 ? "Modo Desarrollador"
++				     : "referencia", title);
++	event(db, "weight", "scale", d);
++}
++
++static void sc_pause(struct ap_store *db, const char *why, int resume)
++{
++	char d[200];
++
++	sc.resume_phase = resume;
++	snprintf(sc.s.note, sizeof(sc.s.note), "%s", why);
++	sc_say("En pausa", why);
++	sc_go(SC_PAUSED);
++	snprintf(d, sizeof(d), "pausa: %s", why);
++	event(db, "weight", "scale", d);
++}
++
++/* tare and factor in use on the node (GET /cal/zero) */
++static int sc_node_cal(struct ap_acq *acq, const struct node *n, double *r0, double *k, int *zero_st)
++{
++	struct ap_acq_result r;
++	struct ap_cbor_item it[16];
++	size_t cnt;
++	double v;
++
++	if (ap_acq_get(acq, n->addr, AP_ACQ_PORT_COAPS, "cal/zero", TIMEOUT_MS, &r) != 0 ||
++	    r.status != AP_ACQ_RESPONSE || r.code_class != 2 ||
++	    ap_cbor_decode_map(r.payload, r.len, it, 16, &cnt) != AP_CBOR_OK ||
++	    ap_cbor_get_number(it, cnt, "r0", r0) != 0 || ap_cbor_get_number(it, cnt, "k", k) != 0 ||
++	    !isfinite(*r0) || !isfinite(*k)) {
++		return -1;
++	}
++	*zero_st = ap_cbor_get_number(it, cnt, "st", &v) == 0 ? (int)v : 0;
++	return 0;
++}
++
++static double sc_g(double raw) /* candidate (Usuario) or active (Desarrollador) calibration */
++{
++	double kg = NAN;
++	bool user = sc.s.mode == 1;
++
++	(void)ap_scale_mass(user ? sc.s.cand_r0 : sc.s.act_r0, user ? sc.s.cand_k : sc.s.act_k, raw, &kg);
++	return kg * 1000;
++}
++
++static void ref_save(void)
++{
++	char tmp[620];
++	FILE *f;
++
++	snprintf(tmp, sizeof(tmp), "%s.tmp", sc.ref_path);
++	f = fopen(tmp, "w");
++	if (f == NULL) {
++		printf("ERROR no se pudo guardar la referencia en %s\n", sc.ref_path);
++		return;
++	}
++	fprintf(f, "# referencia de la colmena (E6)\nhave=%d\nref_kg=%.6f\nwall_ms=%lld\nplaced_shown=%d\n",
++		sc.ref.have_ref ? 1 : 0, sc.ref.ref_kg, (long long)sc.s.ref_wall_ms, sc.ref.placed_shown ? 1 : 0);
++	if (fflush(f) != 0 || fsync(fileno(f)) != 0 || fclose(f) != 0 || rename(tmp, sc.ref_path) != 0) {
++		printf("ERROR no se pudo guardar la referencia en %s\n", sc.ref_path);
++	}
++}
++
++static void ref_load(void)
++{
++	FILE *f = fopen(sc.ref_path, "r");
++	char line[128];
++	int have = 0, placed = 0;
++	double kg = NAN;
++	long long ms = 0;
++
++	if (f == NULL) {
++		return;
++	}
++	while (fgets(line, sizeof(line), f)) {
++		(void)(sscanf(line, "have=%d", &have) || sscanf(line, "ref_kg=%lf", &kg) ||
++		       sscanf(line, "wall_ms=%lld", &ms) || sscanf(line, "placed_shown=%d", &placed));
++	}
++	fclose(f);
++	sc.ref.placed_shown = placed != 0;
++	if (have && isfinite(kg)) {
++		ap_refmon_set_ref(&sc.ref, kg);
++		sc.s.ref_wall_ms = ms;
++		printf("Referencia de la colmena recuperada: %.3f kg (%s)\n", kg, sc.ref_path);
++	}
++}
++
++static void sc_write_csv(void)
++{
++	FILE *f = fopen(sc.csv_path, "w");
++
++	if (f == NULL) {
++		return;
++	}
++	fprintf(f, "masa_ingresada_g,masa_calibracion,ciclo,tara_r0_uV,factor_k_uV_por_kg,"
++		   "hora_cero,cero_uV,cero_g,hora_carga,carga_uV,peso_medido_g,error_g,error_abs_g,"
++		   "hora_retorno,retorno_uV,retorno_g,retorno_a_cero_g,variacion_senal_uV,deriva_uV\n");
++	for (int i = 0; i < sc.s.n_rows; i++) {
++		const struct ap_scale_row *r = &sc.s.rows[i];
++		char t0[24], t1[24], t2[24];
++		const int64_t ts[3] = { r->t_zero_ms, r->t_load_ms, r->t_ret_ms };
++		char *out[3] = { t0, t1, t2 };
++
++		if (r->kind != 'd') {
++			continue;
++		}
++		for (int j = 0; j < 3; j++) {
++			time_t t = (time_t)(ts[j] / 1000);
++			struct tm tm;
++
++			localtime_r(&t, &tm);
++			strftime(out[j], 24, "%Y-%m-%d %H:%M:%S", &tm);
++		}
++		fprintf(f, "%.0f,%s,%d,%.3f,%.4f,%s,%.2f,%.1f,%s,%.2f,%.1f,%+.1f,%.1f,%s,%.2f,%.1f,%+.1f,%.2f,%.2f\n",
++			r->mass_g, r->cal_mass ? "si" : "no", r->cycle, r->r0_uv, r->k, t0, r->zero_uv, r->zero_g, t1,
++			r->load_uv, r->load_g, r->err_g, fabs(r->err_g), t2, r->ret_uv, r->ret_g, r->shift_g, r->sd_uv,
++			r->trend_uv);
++	}
++	fclose(f);
++}
++
++/* Prompt for the step in progress (Spanish, plain words). Modo Usuario shows
++ * grams only; Modo Desarrollador adds the cycle count (its diagnostics in uV go
++ * in the rows and the CSV).
++ */
++static void sc_prompt_for(int p)
++{
++	char t[64], q[240];
++	bool dev = sc.s.mode == 2;
++
++	if (dev) {
++		snprintf(t, sizeof(t), "%.0f g · ciclo %d de %d", sc.s.cur_mass_g, sc.s.cur_cycle, SCALE_CYCLES_DEV);
++	} else if (p >= V_ASK_EMPTY && p <= V_MEAS_RETURN) {
++		snprintf(t, sizeof(t), "Comprobación con %.0f g · ciclo %d de %d", sc.s.cur_mass_g, sc.s.cur_cycle,
++			 SCALE_CYCLES_USER);
++	} else {
++		t[0] = '\0';
++	}
++	switch (p) {
++	case U_ASK_EMPTY: case V_ASK_EMPTY: case D_ASK_EMPTY:
++		sc_say(t[0] ? t : "Calibrar la báscula", "Deja la plataforma vacía y pulsa «Continuar».");
++		break;
++	case U_MEAS_EMPTY: case V_MEAS_EMPTY: case D_MEAS_ZERO: case V_MEAS_RETURN: case D_MEAS_RETURN:
++	case U_MEAS_MASS: case V_MEAS_LOAD: case D_MEAS_LOAD:
++		sc_say(t[0] ? t : "Calibrar la báscula", "Esperando que el peso se estabilice. No toques la plataforma.");
++		break;
++	case U_INPUT_MASS:
++		sc_say("Calibrar la báscula", "Coloca la masa. Escribe su peso conocido en gramos y pulsa «Continuar».");
++		break;
++	case U_VERIFY_MENU:
++		sc_say("Masa tomada", "Retira la masa. Puedes guardar ya o comprobar con otra masa conocida "
++				      "(hasta 2 ciclos por masa).");
++		break;
++	case V_ASK_PLACE: case D_ASK_PLACE:
++		snprintf(q, sizeof(q), "Coloca la masa de %.0f g y pulsa «Continuar».", sc.s.cur_mass_g);
++		sc_say(t, q);
++		break;
++	case V_ASK_REMOVE: case D_ASK_REMOVE:
++		sc_say(t, "Retira la masa, deja la plataforma vacía y pulsa «Continuar».");
++		break;
++	case U_REVIEW:
++		sc_say("Calibración lista para guardar", "Revisa el resultado. «Guardar» la deja en la báscula; "
++							 "«Cancelar» conserva la calibración actual.");
++		break;
++	case U_SAVING:
++		sc_say("Guardando…", "Guardando la calibración en la báscula.");
++		break;
++	case R_ASK:
++		sc_say("Nueva referencia", "¿La colmena está completamente colocada y ya terminaste de acomodarla? "
++					   "Pulsa «Continuar» y no la toques.");
++		break;
++	case R_LEARN:
++		sc_say("Estableciendo peso de referencia…", "No toques la colmena. Si se mueve, la medición vuelve a "
++							    "empezar.");
++		break;
++	case R_REVIEW:
++		snprintf(q, sizeof(q), "Peso obtenido: %.2f kg. «Guardar» lo deja como referencia; «Cancelar» "
++				       "conserva la anterior.", sc.s.ref_cand_kg);
++		sc_say("Confirmar la referencia", q);
++		break;
++	default:
++		break;
++	}
++}
++
++static void sc_to(int p)
++{
++	sc_prompt_for(p);
++	sc_go(p);
++}
++
++static int sc_parse_masses(const char *list, double *out, int cap)
++{
++	char buf[64], *save = NULL, *tok;
++	int n = 0;
++
++	snprintf(buf, sizeof(buf), "%s", list);
++	for (tok = strtok_r(buf, ",; ", &save); tok && n < cap; tok = strtok_r(NULL, ",; ", &save)) {
++		char *end;
++		double g = strtod(tok, &end);
++
++		if (end == tok || *end != '\0' || !(g > 0) || g > 12000) {
++			return -1;
++		}
++		out[n++] = g;
++	}
++	return n > 0 ? n : -1;
++}
++
++static void sc_start(struct ap_acq *acq, struct ap_store *db, const struct node *wn, int mode,
++		     double cal_g, const char *list)
++{
++	double r0, k;
++	int zst;
++	bool tare_busy;
++	char d[160];
++
++	pthread_mutex_lock(&live.mu);
++	tare_busy = live.tare.following;
++	pthread_mutex_unlock(&live.mu);
++	if (wn->addr[0] == '\0' || tare_busy) {
++		snprintf(sc.s.note, sizeof(sc.s.note), "%s", tare_busy ? "Espere a que termine «Ajustar cero»."
++								      : "No hay báscula instalada.");
++		return;
++	}
++	if (sc_node_cal(acq, wn, &r0, &k, &zst) != 0 || zst == 1) {
++		snprintf(sc.s.note, sizeof(sc.s.note), "%s", zst == 1 ? "La báscula está ajustando el cero."
++								 : "La báscula no responde: intente de nuevo.");
++		return;
++	}
++	if (mode == 2) {
++		double m[6];
++		int n = sc_parse_masses(list, m, 6);
++
++		if (n < 0) {
++			snprintf(sc.s.note, sizeof(sc.s.note), "Escribe las masas en gramos (entre 1 y 12000) separadas por comas.");
++			return;
++		}
++		memset(&sc.s.rows, 0, sizeof(sc.s.rows));
++		sc.s.n_rows = 0;
++		memcpy(sc.s.masses_g, m, sizeof(m));
++		sc.s.n_masses = n;
++		sc.s.mass_idx = 0;
++		sc.s.cal_mass_g = cal_g;
++	} else if (mode == 1) {
++		memset(&sc.s.rows, 0, sizeof(sc.s.rows));
++		sc.s.n_rows = 0;
++		sc.s.cand_r0 = sc.s.cand_k = NAN;
++	}
++	sc.s.mode = mode;
++	sc.s.act_r0 = r0;
++	sc.s.act_k = k;
++	sc.s.result = 0;
++	sc.s.note[0] = '\0';
++	sc.s.started_ms = wall_ms();
++	sc.s.finished_ms = 0;
++	sc.s.cur_cycle = 1;
++	sc.s.cycles_per_mass = mode == 2 ? SCALE_CYCLES_DEV : SCALE_CYCLES_USER;
++	if (mode == 2) {
++		sc.s.cur_mass_g = sc.s.masses_g[0];
++	}
++	ap_refmon_reset_timers(&sc.ref);
++	snprintf(d, sizeof(d), "%s iniciado (r0 %.2f uV, k %.3f uV/kg en uso)",
++		 mode == 1 ? "Modo Usuario" : mode == 2 ? "Modo Desarrollador" : "aprendizaje de referencia", r0, k);
++	event(db, "weight", "scale", d);
++	sc_to(mode == 1 ? U_ASK_EMPTY : mode == 2 ? D_ASK_EMPTY : R_ASK);
++}
++
++/* After «Continuar» on an ASK step */
++static void sc_next(double mass_g)
++{
++	switch (sc.s.phase) {
++	case U_ASK_EMPTY: sc_to(U_MEAS_EMPTY); break;
++	case U_INPUT_MASS:
++		if (!(mass_g > 0) || mass_g > 12000) {
++			snprintf(sc.s.note, sizeof(sc.s.note), "Escribe un peso conocido entre 1 y 12000 g.");
++			return;
++		}
++		sc.s.cal_mass_g = sc.s.cur_mass_g = mass_g;
++		sc_to(U_MEAS_MASS);
++		break;
++	case V_ASK_EMPTY: sc_to(V_MEAS_EMPTY); break;
++	case V_ASK_PLACE: sc_to(V_MEAS_LOAD); break;
++	case V_ASK_REMOVE: sc_to(V_MEAS_RETURN); break;
++	case D_ASK_EMPTY: sc_to(D_MEAS_ZERO); break;
++	case D_ASK_PLACE: sc_to(D_MEAS_LOAD); break;
++	case D_ASK_REMOVE: sc_to(D_MEAS_RETURN); break;
++	case R_ASK: sc_to(R_LEARN); break;
++	default: return;
++	}
++	sc.s.note[0] = '\0';
++}
++
++static void sc_add_row(void)
++{
++	if (sc.s.n_rows < AP_SCALE_ROWS) {
++		sc.s.rows[sc.s.n_rows++] = sc.cur;
++	}
++}
++
++/* A measurement became steady: value in raw uV (kg for the reference) */
++static void sc_measured(struct ap_store *db, double v)
++{
++	int64_t now = wall_ms();
++	char d[200];
++
++	switch (sc.s.phase) {
++	case U_MEAS_EMPTY:
++		sc.s.cand_r0 = v;
++		sc_to(U_INPUT_MASS);
++		break;
++	case U_MEAS_MASS: {
++		/* with the factor in use, does the reading look like the mass typed? */
++		double est_g = (v - sc.s.cand_r0) / sc.s.act_k * 1000;
++
++		if (fabs(fabs(est_g) - sc.s.cal_mass_g) > SCALE_MASS_TOL * sc.s.cal_mass_g) {
++			snprintf(d, sizeof(d), "El peso no coincide con la masa indicada (marca unos %.0f g y escribiste %.0f g). "
++					       "Revisa la masa e inténtalo de nuevo.", fabs(est_g), sc.s.cal_mass_g);
++			sc_pause(db, d, U_INPUT_MASS);
++			return;
++		}
++	}
++		if (!ap_scale_factor(sc.s.cand_r0, v, sc.s.cal_mass_g / 1000, &sc.s.cand_k)) {
++			sc_pause(db, "El peso no cambió al colocar la masa. Coloca la masa e inténtalo de nuevo.",
++				 U_INPUT_MASS);
++			return;
++		}
++		memset(&sc.cur, 0, sizeof(sc.cur));
++		sc.cur.kind = 'c';
++		sc.cur.mass_g = sc.s.cal_mass_g;
++		sc.cur.cycle = 1;
++		sc.cur.cal_mass = true;
++		sc.cur.zero_g = 0;
++		sc.cur.load_g = (v - sc.s.cand_r0) / sc.s.act_k * 1000; /* with the calibration in use */
++		sc.cur.err_g = sc.cur.load_g - sc.cur.mass_g;
++		sc.cur.t_load_ms = now;
++		sc.cur.zero_uv = sc.s.cand_r0;
++		sc.cur.load_uv = v;
++		sc_add_row();
++		snprintf(d, sizeof(d), "candidato: r0 %.2f uV, k %.3f uV/kg con %.0f g", sc.s.cand_r0, sc.s.cand_k,
++			 sc.s.cal_mass_g);
++		event(db, "weight", "scale", d);
++		sc_to(U_VERIFY_MENU);
++		break;
++	case V_MEAS_EMPTY: case D_MEAS_ZERO:
++		memset(&sc.cur, 0, sizeof(sc.cur));
++		sc.cur.kind = sc.s.mode == 2 ? 'd' : 'v';
++		sc.cur.mass_g = sc.s.cur_mass_g;
++		sc.cur.cycle = sc.s.cur_cycle;
++		sc.cur.cal_mass = fabs(sc.s.cur_mass_g - sc.s.cal_mass_g) < 0.5;
++		sc.cur.zero_g = sc_g(v);
++		sc.cur.t_zero_ms = now;
++		sc.cur.zero_uv = v;
++		sc.cur.sd_uv = sc.stab.sd_worst;
++		sc.cur.trend_uv = sc.stab.trend;
++		sc.cur.r0_uv = sc.s.mode == 1 ? sc.s.cand_r0 : sc.s.act_r0;
++		sc.cur.k = sc.s.mode == 1 ? sc.s.cand_k : sc.s.act_k;
++		if (fabs(sc.cur.zero_g) > SCALE_EMPTY_TOL_G) {
++			snprintf(d, sizeof(d), "La plataforma no está vacía (marca %.0f g). Retira todo e inténtalo de nuevo.",
++				 sc.cur.zero_g);
++			sc_pause(db, d, sc.s.phase == V_MEAS_EMPTY ? V_ASK_EMPTY : D_ASK_EMPTY);
++			return;
++		}
++		sc_to(sc.s.phase == V_MEAS_EMPTY ? V_ASK_PLACE : D_ASK_PLACE);
++		break;
++	case V_MEAS_LOAD: case D_MEAS_LOAD:
++		sc.cur.load_g = sc_g(v);
++		sc.cur.err_g = sc.cur.load_g - sc.cur.mass_g;
++		sc.cur.t_load_ms = now;
++		sc.cur.load_uv = v;
++		sc.cur.sd_uv = fmax(sc.cur.sd_uv, sc.stab.sd_worst);
++		sc.cur.trend_uv = fmax(sc.cur.trend_uv, sc.stab.trend);
++		if (fabs(sc.cur.err_g) > SCALE_CHECK_TOL * sc.cur.mass_g) {
++			snprintf(d, sizeof(d), "El peso medido (%.0f g) no coincide con la masa de %.0f g. Revisa la masa e inténtalo de nuevo.",
++				 sc.cur.load_g, sc.cur.mass_g);
++			sc_pause(db, d, sc.s.phase == V_MEAS_LOAD ? V_ASK_PLACE : D_ASK_PLACE);
++			return;
++		}
++		sc_to(sc.s.phase == V_MEAS_LOAD ? V_ASK_REMOVE : D_ASK_REMOVE);
++		break;
++	case V_MEAS_RETURN: case D_MEAS_RETURN:
++		sc.cur.ret_g = sc_g(v);
++		sc.cur.shift_g = sc.cur.ret_g - sc.cur.zero_g;
++		sc.cur.t_ret_ms = now;
++		sc.cur.ret_uv = v;
++		sc.cur.sd_uv = fmax(sc.cur.sd_uv, sc.stab.sd_worst);
++		sc.cur.trend_uv = fmax(sc.cur.trend_uv, sc.stab.trend);
++		if (fabs(sc.cur.ret_g) > SCALE_EMPTY_TOL_G) {
++			snprintf(d, sizeof(d), "La plataforma no quedó vacía (marca %.0f g). Retira la masa e inténtalo de nuevo.",
++				 sc.cur.ret_g);
++			sc_pause(db, d, sc.s.phase == V_MEAS_RETURN ? V_ASK_REMOVE : D_ASK_REMOVE);
++			return;
++		}
++		sc_add_row();
++		snprintf(d, sizeof(d), "%s %.0f g ciclo %d: cero %.1f g, peso %.1f g (error %+.1f g), retorno %.1f g",
++			 sc.cur.kind == 'd' ? "precision" : "verificacion", sc.cur.mass_g, sc.cur.cycle, sc.cur.zero_g,
++			 sc.cur.load_g, sc.cur.err_g, sc.cur.ret_g);
++		event(db, "weight", "scale", d);
++		if (sc.s.phase == V_MEAS_RETURN) {
++			sc_to(U_VERIFY_MENU);
++			break;
++		}
++		if (++sc.s.cur_cycle > SCALE_CYCLES_DEV) {
++			sc.s.cur_cycle = 1;
++			if (++sc.s.mass_idx >= sc.s.n_masses) {
++				sc_write_csv();
++				sc_finish(db, 1, "Prueba de precisión terminada",
++					  "Las 5 colocaciones de cada masa quedaron registradas. Puede descargar el CSV.");
++				break;
++			}
++			sc.s.cur_mass_g = sc.s.masses_g[sc.s.mass_idx];
++		}
++		sc_to(D_ASK_EMPTY);
++		break;
++	case R_LEARN:
++		sc.s.ref_cand_kg = v;
++		sc_to(R_REVIEW);
++		break;
++	default:
++		break;
++	}
++}
++
++static void sc_cancel(struct ap_store *db)
++{
++	if (sc.s.mode == 0 || sc.s.phase == SC_DONE || sc.s.phase == U_SAVING) {
++		return;
++	}
++	if (sc.s.mode == 2 && sc.s.n_rows > 0) {
++		sc_write_csv(); /* what was measured stays downloadable */
++	}
++	sc_finish(db, -1, "Cancelado",
++		  sc.s.mode == 3 ? "Se conserva la referencia anterior." :
++		  sc.s.mode == 1 ? "Se conserva la calibración activa de la báscula." :
++				   "Prueba interrumpida: los ciclos completos quedan en el informe.");
++}
++
++/* Modo Usuario: PUT /cal/set {"r0": f64, "k": f64}, then confirm what is in use */
++static void be64(uint8_t *b, double d)
++{
++	uint64_t u;
++
++	memcpy(&u, &d, sizeof(u));
++	for (int i = 7; i >= 0; i--) {
++		b[i] = (uint8_t)(u & 0xFF);
++		u >>= 8;
++	}
++}
++
++static bool sc_same(double a, double b)
++{
++	return fabs(a - b) <= 1e-3 * fmax(1.0, fabs(b)); /* the node reports float32 */
+ }
+ 
++static void sc_save_step(struct ap_acq *acq, struct ap_store *db, const struct node *wn)
++{
++	uint8_t body[24] = { 0xA2, 0x62, 'r', '0', 0xFB }; /* 5 + 8 + 3 + 8 bytes */
++	struct ap_acq_result r;
++	double r0 = NAN, k = NAN;
++	int zst = 0;
++
++	if (!sc.save_unconfirmed) {
++		be64(body + 5, sc.s.cand_r0);
++		body[13] = 0x61;
++		body[14] = 'k';
++		body[15] = 0xFB;
++		be64(body + 16, sc.s.cand_k);
++		if (ap_acq_put_cbor(acq, wn->addr, AP_ACQ_PORT_COAPS, "cal/set", body, sizeof(body), TIMEOUT_MS,
++				    &r) == 0 && r.status == AP_ACQ_RESPONSE) {
++			if (r.code_class != 2) {
++				printf("weight: /cal/set respondio %d.%02d\n", r.code_class, r.code_detail);
++				sc_finish(db, -2, "No se guardó", "La báscula no aceptó la calibración y conserva la anterior.");
++				return;
++			}
++		}
++		sc.save_unconfirmed = true; /* answer or not: confirm with GET /cal/zero */
++	}
++	if (sc_node_cal(acq, wn, &r0, &k, &zst) != 0) {
++		snprintf(sc.s.note, sizeof(sc.s.note), "Sin respuesta de la báscula: se confirmará qué calibración "
++						       "quedó activa cuando vuelva la comunicación.");
++		return; /* next tick asks again */
++	}
++	sc.save_unconfirmed = false;
++	if (sc_same(r0, sc.s.cand_r0) && sc_same(k, sc.s.cand_k)) {
++		printf("weight: calibracion guardada r0 %.3f uV, k %.4f uV/kg\n", r0, k);
++		sc_finish(db, 1, "Calibración guardada", "La báscula quedó calibrada. Ya puedes usarla.");
++	} else {
++		printf("weight: la bascula conserva r0 %.3f uV, k %.4f uV/kg\n", r0, k);
++		sc_finish(db, -2, "No se guardó", "La báscula conserva la calibración anterior. Inténtalo de nuevo.");
++	}
++}
++
++static void sc_command(struct ap_acq *acq, struct ap_store *db, const struct node *wn)
++{
++	char cmd[16], list[64];
++	double mass, cal;
++
++	pthread_mutex_lock(&live.mu);
++	memcpy(cmd, live.scale.cmd, sizeof(cmd));
++	memcpy(list, live.scale.cmd_list, sizeof(list));
++	mass = live.scale.cmd_mass_g;
++	cal = live.scale.cmd_cal_g;
++	live.scale.cmd[0] = '\0';
++	pthread_mutex_unlock(&live.mu);
++	cmd[sizeof(cmd) - 1] = '\0';
++	list[sizeof(list) - 1] = '\0';
++	if (cmd[0] == '\0') {
++		return;
++	}
++	bool idle = sc.s.mode == 0 || sc.s.phase == SC_DONE;
++
++	if (strcmp(cmd, "usuario") == 0 && idle) {
++		sc_start(acq, db, wn, 1, 0, "");
++	} else if (strcmp(cmd, "desarrollador") == 0 && idle) {
++		sc_start(acq, db, wn, 2, cal, list);
++	} else if (strcmp(cmd, "referencia") == 0 && idle) {
++		sc_start(acq, db, wn, 3, 0, "");
++	} else if (strcmp(cmd, "next") == 0) {
++		sc_next(mass);
++	} else if (strcmp(cmd, "verify") == 0 && sc.s.phase == U_VERIFY_MENU) {
++		int done = 0;
++
++		for (int i = 0; i < sc.s.n_rows; i++) {
++			done += fabs(sc.s.rows[i].mass_g - mass) < 0.5;
++		}
++		if (!(mass > 0) || mass > 12000) {
++			snprintf(sc.s.note, sizeof(sc.s.note), "Escribe un peso conocido entre 1 y 12000 g.");
++		} else if (done >= SCALE_CYCLES_USER) {
++			snprintf(sc.s.note, sizeof(sc.s.note), "Ya hiciste %d ciclos con %.0f g: usa otra masa o guarda.", SCALE_CYCLES_USER, mass);
++		} else {
++			sc.s.cur_mass_g = mass;
++			sc.s.cur_cycle = done + 1;
++			sc.s.note[0] = '\0';
++			sc_to(V_ASK_EMPTY);
++		}
++	} else if (strcmp(cmd, "finish") == 0 && sc.s.phase == U_VERIFY_MENU) {
++		sc_to(U_REVIEW);
++	} else if (strcmp(cmd, "save") == 0 && sc.s.phase == U_REVIEW) {
++		sc.save_unconfirmed = false;
++		sc_to(U_SAVING);
++	} else if (strcmp(cmd, "save") == 0 && sc.s.phase == R_REVIEW) {
++		char d[160];
++
++		ap_refmon_set_ref(&sc.ref, sc.s.ref_cand_kg);
++		sc.s.ref_wall_ms = wall_ms();
++		ref_save();
++		snprintf(d, sizeof(d), "Referencia guardada: %.3f kg. La tara y el factor no cambiaron.", sc.s.ref_cand_kg);
++		sc_finish(db, 1, "Referencia establecida", d);
++	} else if (strcmp(cmd, "retry") == 0 && sc.s.phase == SC_PAUSED) {
++		sc.s.note[0] = '\0';
++		sc_to(sc.resume_phase);
++	} else if (strcmp(cmd, "cancel") == 0) {
++		sc_cancel(db);
++	} else if (strcmp(cmd, "close") == 0 && sc.s.phase == SC_DONE) {
++		sc.s.mode = 0;
++		sc_go(SC_IDLE);
++		sc.s.title[0] = sc.s.prompt[0] = sc.s.note[0] = '\0';
++	} else if (strcmp(cmd, "dismiss") == 0) {
++		sc.s.placed_hint = false;
++	}
++}
++
++/* Each fresh weight reading (from poll_one) */
++static void scale_on_weight(struct ap_store *db, struct node *n, bool ok, double v, uint32_t max_age,
++			    double now_s)
++{
++	bool fresh = ok && max_age >= SCALE_FRESH_MAXAGE && isfinite(v);
++
++	if (fresh) {
++		sc.last_fresh_s = now_s;
++	}
++	sc.s.live_g = ok ? v * 1000 : NAN;
++	if (sc.s.mode != 0 && sc_measuring_phase(sc.s.phase) && fresh) {
++		double x = sc.s.mode == 3 ? v : v * sc.s.act_k + sc.s.act_r0;
++		int res = ap_stab_add(&sc.stab, x);
++		double scale_g = sc.s.mode == 3 ? 1000 : 1000 / fabs(sc.s.act_k);
++
++		sc.s.windows = sc.stab.n_win;
++		sc.s.sd_g = sc.stab.sd_worst * scale_g;
++		sc.s.trend_g = sc.stab.trend * scale_g;
++		if (res == AP_STAB_STABLE) {
++			sc_measured(db, sc.stab.value);
++		} else if (res == AP_STAB_GAVE_UP) {
++			int back = sc.s.phase == U_MEAS_EMPTY ? U_ASK_EMPTY : sc.s.phase == U_MEAS_MASS ? U_INPUT_MASS
++				 : sc.s.mode == 2 ? D_ASK_EMPTY /* the cycle starts again */
++				 : sc.s.mode == 3 ? R_ASK : V_ASK_EMPTY;
++
++			sc_pause(db, "La lectura sigue cambiando. Deja la plataforma quieta e inténtalo de nuevo.", back);
++		}
++	}
++
++	/* reference and its alert, only while no wizard runs and no zero adjustment */
++	bool tare_busy;
++
++	pthread_mutex_lock(&live.mu);
++	tare_busy = live.tare.following;
++	pthread_mutex_unlock(&live.mu);
++	if (sc.s.mode != 0 && sc.s.phase != SC_DONE) {
++		ap_refmon_reset_timers(&sc.ref);
++	} else if (tare_busy || !fresh) {
++		ap_refmon_reset_timers(&sc.ref);
++	} else {
++		pthread_mutex_lock(&live.mu);
++		struct ap_ref_params p = { .dev_kg = live.cfg.weight_rate_kg, .hold_s = live.cfg.weight_window_s,
++					   .rearm = REF_REARM, .place_kg = REF_PLACE_KG,
++					   .place_hold_s = REF_PLACE_HOLD_S };
++		pthread_mutex_unlock(&live.mu);
++		enum ap_ref_event e = ap_refmon_step(&sc.ref, &p, now_s, v);
++		char d[160];
++
++		sc.s.dev_kg = p.dev_kg;
++		sc.s.hold_s = p.hold_s;
++		if (e == AP_REF_PLACED) {
++			sc.s.placed_hint = true;
++			ref_save();
++			snprintf(d, sizeof(d), "Colmena colocada: aumento sostenido de %.2f kg; use «Establecer nueva "
++					       "referencia»", v - sc.ref.base_kg);
++			event(db, "weight", "placed", d);
++		} else if (e == AP_REF_RAISED || e == AP_REF_CLEARED) {
++			snprintf(d, sizeof(d), "%s: %+.3f kg respecto a la referencia %.3f kg (limite %.2f kg durante %.0f s)",
++				 n->rule_name[0], sc.ref.last_diff, sc.ref.ref_kg, p.dev_kg, p.hold_s);
++			event(db, "weight", e == AP_REF_RAISED ? "alert_raised" : "alert_cleared", d);
++		}
++	}
++	n->rstate[0].active = sc.ref.have_ref && sc.ref.alert;
++	sc.s.ref_have = sc.ref.have_ref;
++	sc.s.ref_kg = sc.ref.ref_kg;
++	sc.s.ref_alert = sc.ref.alert;
++	sc.s.ref_diff_kg = sc.ref.have_ref && ok ? v - sc.ref.ref_kg : NAN;
++}
++
++/* Every loop tick (1 s): commands, saving, lost readings; then publish */
++static void scale_tick(struct ap_acq *acq, struct ap_store *db, const struct node *wn)
++{
++	double now_s = mono_ms() / 1000.0;
++
++	if (wn->addr[0] != '\0') {
++		sc_command(acq, db, wn);
++		if (sc.s.phase == U_SAVING) {
++			sc_save_step(acq, db, wn);
++		}
++		if (sc.s.mode != 0 && sc_measuring_phase(sc.s.phase) &&
++		    now_s - fmax(sc.last_fresh_s, sc.measure_since_s) > SCALE_STALE_S) {
++			int back = sc.s.phase == U_MEAS_EMPTY ? U_ASK_EMPTY : sc.s.phase == U_MEAS_MASS ? U_INPUT_MASS
++				 : sc.s.mode == 2 ? D_ASK_EMPTY : sc.s.mode == 3 ? R_ASK : V_ASK_EMPTY;
++
++			sc_pause(db, "Se perdió la conexión con la báscula. Revisa que esté encendida e inténtalo de nuevo.", back);
++		}
++	}
++	sc_publish();
++}
++
++static void scale_init(const char *dbpath)
++{
++	char dir[512];
++	const char *slash = strrchr(dbpath, '/');
++
++	snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - dbpath) : 1, slash ? dbpath : ".");
++	snprintf(sc.ref_path, sizeof(sc.ref_path), "%s/reference.conf", dir);
++	snprintf(sc.csv_path, sizeof(sc.csv_path), "%s/precision.csv", dir);
++	ap_refmon_init(&sc.ref);
++	sc.s.sd_g = sc.s.trend_g = sc.s.live_g = sc.s.ref_diff_kg = NAN;
++	ref_load();
++	sc.s.ref_have = sc.ref.have_ref;
++	sc.s.ref_kg = sc.ref.ref_kg;
++	sc_publish();
++}
++
++const char *ap_scale_csv_path(void)
++{
++	return sc.csv_path;
++}
+ /* One log line every SUMMARY_S with what the readings used to say (F10) */
+ static void summary(double last_cycle_ms)
+ {
+@@ -486,6 +1420,11 @@
+ 	}
+ 	live.cfg = cfg;
+ 	live.configured = ap_is_configured(flag);
++	live.tare.st = -1;
++	live.tare.following = true; /* ask once at start: which tare is in use, a job left running? */
++	live.tare.sd = live.tare.tr = live.tare.sdx = live.tare.trx = NAN;
++	live.tare.r0 = live.tare.prev = live.tare.nw = live.tare.k = NAN;
++	scale_init(dbpath);
+ 	web.live = &live;
+ 	web.db_path = dbpath;
+ 	web.docroot = webdir;
+@@ -512,6 +1451,7 @@
+ 	double next_summary_s = ap_web_now_mono_s() + SUMMARY_S;
+ 
+ 	struct timespec next;
++	double due_s[AP_LIVE_NODES] = { 0 };
+ 
+ 	clock_gettime(CLOCK_MONOTONIC, &next);
+ 	while (!stop && cycles != 0) {
+@@ -552,7 +1492,31 @@
+ 			event(db, "apisensd", "config", d);
+ 		}
+ 
+-		cycle(acq, db, nodes, AP_LIVE_NODES, &cfg);
++		/* E6: a 1-s tick. Each node has its own due time: the temperature every
++		 * poll_s; the weight every poll_s, or every SCALE_FAST_S while a scale
++		 * wizard measures (and then nothing else goes to that node).
++		 */
++		bool full_cycle = false;
++		double now_s = ap_web_now_mono_s();
++
++		for (int i = 0; i < AP_LIVE_NODES && !stop; i++) {
++			double every = (i == 1 && scale_fast()) ? SCALE_FAST_S : (double)cfg.poll_s;
++
++			if (now_s < due_s[i]) {
++				continue;
++			}
++			poll_one(acq, db, &nodes[i], i, &cfg);
++			due_s[i] = (now_s - due_s[i] > every) ? now_s + every : due_s[i] + every;
++			if (i == 1 && !scale_fast() && !stop) {
++				tare_step(acq, db, &nodes[1]);
++			}
++			full_cycle |= i == 0 || nodes[0].addr[0] == '\0';
++		}
++		scale_tick(acq, db, &nodes[1]);
++		(void)ap_notify("WATCHDOG=1"); /* the loop is alive (F10) */
++		if (!full_cycle) {
++			goto sleep_tick;
++		}
+ 		cms = (ap_web_now_mono_s() - c0) * 1000.0;
+ 		if (metrics_on) {
+ 			struct ap_metrics m;
+@@ -569,7 +1533,6 @@
+ 			live.max_cycle_ms = cms;
+ 		}
+ 		pthread_mutex_unlock(&live.mu);
+-		(void)ap_notify("WATCHDOG=1"); /* the loop is alive (F10) */
+ 		if (ap_web_now_mono_s() >= next_summary_s) {
+ 			summary(cms);
+ 			next_summary_s += SUMMARY_S;
+@@ -577,14 +1540,15 @@
+ 		if (cycles > 0) {
+ 			cycles--;
+ 		}
+-		next.tv_sec += cfg.poll_s;
++sleep_tick:
++		next.tv_sec += 1;
+ 		while (!stop && cycles != 0 &&
+ 		       clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {
+ 		}
+ 		struct timespec now;
+ 
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+-		if (now.tv_sec > next.tv_sec + (time_t)cfg.poll_s) { /* fell behind: don't burst */
++		if (now.tv_sec > next.tv_sec + 2) { /* fell behind: don't burst */
+ 			next = now;
+ 		}
+ 	}
+diff -ruN -x build apisens/linux/src/scale.c apisens_e6/linux/src/scale.c
+--- apisens/linux/src/scale.c	1969-12-31 19:00:00.000000000 -0500
++++ apisens_e6/linux/src/scale.c	2026-12-01 06:02:15.489112896 -0500
+@@ -0,0 +1,169 @@
++/* See include/apisens/scale.h */
++#include <math.h>
++#include <string.h>
++
++#include "apisens/scale.h"
++
++#define K_MIN 1e-6
++
++int ap_stab_init(struct ap_stab *s, int win_n, int need, int max_win, double sd_max,
++		 double trend_max)
++{
++	if (s == NULL || win_n < 2 || win_n > AP_STAB_MAX_N || need < 1 || max_win < need ||
++	    max_win > AP_STAB_MAX_WIN || !(sd_max > 0) || !(trend_max > 0)) {
++		return -1;
++	}
++	memset(s, 0, sizeof(*s));
++	s->win_n = win_n;
++	s->need = need;
++	s->max_win = max_win;
++	s->sd_max = sd_max;
++	s->trend_max = trend_max;
++	s->sd_worst = NAN;
++	s->trend = NAN;
++	s->value = NAN;
++	return 0;
++}
++
++int ap_stab_add(struct ap_stab *s, double x)
++{
++	double m = 0, sq = 0, lo, hi, worst = 0, sum = 0;
++	int first;
++
++	if (s->result != AP_STAB_MEASURING || !isfinite(x)) {
++		return s->result;
++	}
++	s->buf[s->n_buf++] = x;
++	if (s->n_buf < s->win_n) {
++		return s->result;
++	}
++	for (int i = 0; i < s->n_buf; i++) {
++		m += s->buf[i];
++	}
++	m /= s->n_buf;
++	for (int i = 0; i < s->n_buf; i++) {
++		sq += (s->buf[i] - m) * (s->buf[i] - m);
++	}
++	s->mean[s->n_win] = m;
++	s->sd[s->n_win] = sqrt(sq / s->n_buf);
++	s->n_win++;
++	s->n_buf = 0;
++
++	if (s->n_win < s->need) {
++		return s->result;
++	}
++	first = s->n_win - s->need;
++	lo = hi = s->mean[first];
++	for (int i = first; i < s->n_win; i++) {
++		lo = fmin(lo, s->mean[i]);
++		hi = fmax(hi, s->mean[i]);
++		worst = fmax(worst, s->sd[i]);
++		sum += s->mean[i];
++	}
++	s->sd_worst = worst;
++	s->trend = hi - lo;
++	if (worst <= s->sd_max && hi - lo <= s->trend_max) {
++		s->value = sum / s->need;
++		s->result = AP_STAB_STABLE;
++	} else if (s->n_win >= s->max_win) {
++		s->result = AP_STAB_GAVE_UP;
++	}
++	return s->result;
++}
++
++bool ap_scale_factor(double r0, double r_mass, double m_kg, double *k)
++{
++	double f;
++
++	if (k == NULL || !(m_kg > 0) || !isfinite(r0) || !isfinite(r_mass)) {
++		return false;
++	}
++	f = (r_mass - r0) / m_kg;
++	if (fabs(f) < K_MIN) {
++		return false;
++	}
++	*k = f;
++	return true;
++}
++
++bool ap_scale_mass(double r0, double k, double r, double *kg)
++{
++	if (kg == NULL || !isfinite(k) || fabs(k) < K_MIN || !isfinite(r0) || !isfinite(r)) {
++		return false;
++	}
++	*kg = (r - r0) / k;
++	return true;
++}
++
++void ap_refmon_init(struct ap_refmon *m)
++{
++	memset(m, 0, sizeof(*m));
++	m->above_since = -1;
++	m->out_since = -1;
++	m->last_diff = NAN;
++}
++
++void ap_refmon_reset_timers(struct ap_refmon *m)
++{
++	m->above_since = -1;
++	m->out_since = -1;
++}
++
++void ap_refmon_set_ref(struct ap_refmon *m, double ref_kg)
++{
++	m->have_ref = true;
++	m->ref_kg = ref_kg;
++	m->alert = false;
++	m->last_diff = 0;
++	ap_refmon_reset_timers(m);
++}
++
++enum ap_ref_event ap_refmon_step(struct ap_refmon *m, const struct ap_ref_params *p, double now_s,
++				 double w)
++{
++	if (!isfinite(w)) {
++		return AP_REF_NONE;
++	}
++	if (!m->have_ref) {
++		if (!m->have_base || w < m->base_kg) {
++			m->have_base = true;
++			m->base_kg = w;
++		}
++		if (w - m->base_kg >= p->place_kg) {
++			if (m->above_since < 0) {
++				m->above_since = now_s;
++			}
++			if (!m->placed_shown && now_s - m->above_since >= p->place_hold_s) {
++				m->placed_shown = true;
++				return AP_REF_PLACED;
++			}
++		} else {
++			m->above_since = -1;
++		}
++		return AP_REF_NONE;
++	}
++
++	double d = w - m->ref_kg;
++
++	m->last_diff = d;
++	if (m->alert) {
++		if (fabs(d) <= p->rearm * p->dev_kg) {
++			m->alert = false;
++			m->out_since = -1;
++			return AP_REF_CLEARED;
++		}
++		return AP_REF_NONE;
++	}
++	if (fabs(d) > p->dev_kg) {
++		if (m->out_since < 0) {
++			m->out_since = now_s;
++		}
++		if (now_s - m->out_since >= p->hold_s) {
++			m->alert = true;
++			return AP_REF_RAISED;
++		}
++	} else {
++		m->out_since = -1;
++	}
++	return AP_REF_NONE;
++}
+diff -ruN -x build apisens/linux/src/web_api.c apisens_e6/linux/src/web_api.c
+--- apisens/linux/src/web_api.c	2026-11-27 17:22:11.000000000 -0500
++++ apisens_e6/linux/src/web_api.c	2026-12-01 06:02:15.489112896 -0500
+@@ -776,6 +776,230 @@
+ 	json_reply(resp);
+ }
+ 
++/* ---------- «Ajustar cero» (E5) ---------- */
++
++static const char *tare_st_str(int st)
++{
++	static const char *const s[] = { "idle", "measuring", "saved", "unstable", "cancelled", "failed" };
++
++	return st >= 0 && st < 6 ? s[st] : "none";
++}
++
++static void tare_get(struct ap_web *w, struct ap_http_resp *resp)
++{
++	struct ap_live *l = w->live;
++	struct ap_live_tare *t = &l->tare;
++	struct ap_buf *b = &resp->body;
++
++	pthread_mutex_lock(&l->mu);
++	ap_buf_printf(b, "{\"pending\":");
++	ap_buf_json_str(b, t->request == AP_TARE_REQ_START ? "start"
++			   : t->request == AP_TARE_REQ_CANCEL ? "cancel" : "");
++	ap_buf_printf(b, ",\"following\":%s,\"unconfirmed\":%s,\"have\":%s,\"state\":",
++		      t->following ? "true" : "false", t->unconfirmed ? "true" : "false",
++		      t->have ? "true" : "false");
++	ap_buf_json_str(b, tare_st_str(t->have ? t->st : -1));
++	ap_buf_printf(b, ",\"id\":%u,\"windows\":%u,\"need\":%u,\"max\":%u", t->id, t->n, t->need, t->max);
++	num_or_null(b, "sd_uv", t->sd, "%.2f");
++	num_or_null(b, "trend_uv", t->tr, "%.2f");
++	num_or_null(b, "sd_max_uv", t->sdx, "%.2f");
++	num_or_null(b, "trend_max_uv", t->trx, "%.2f");
++	num_or_null(b, "r0_uv", t->r0, "%.2f");
++	num_or_null(b, "prev_uv", t->prev, "%.2f");
++	num_or_null(b, "new_uv", t->nw, "%.2f");
++	num_or_null(b, "k_uv_per_kg", t->k, "%.3f");
++	ap_buf_printf(b, ",\"note\":");
++	ap_buf_json_str(b, t->note);
++	ap_buf_printf(b, ",\"node_ms\":%lld,\"weight_installed\":%s}", (long long)t->wall_ms,
++		      l->n_nodes > 1 && l->nodes[1].addr[0] ? "true" : "false");
++	pthread_mutex_unlock(&l->mu);
++	json_reply(resp);
++}
++
++/* Only flags it: the poll loop owns the CoAP session. Starting needs the word
++ * VACIA, as the reset needs BORRAR: the page asks for it after the beekeeper
++ * confirms the platform is empty.
++ */
++static void tare_post(struct ap_web *w, const struct ap_http_req *req, struct ap_http_resp *resp,
++		      bool start)
++{
++	struct ap_live *l = w->live;
++	char word[16] = "";
++	bool busy;
++
++	if (start) {
++		(void)ap_http_query(req->body, "confirm", word, sizeof(word));
++		for (char *c = word; *c; c++) {
++			*c = (char)toupper((unsigned char)*c);
++		}
++		if (strcmp(word, "VACIA") != 0) {
++			json_error(resp, 400, "Confirme que la plataforma está vacía.");
++			return;
++		}
++	}
++	pthread_mutex_lock(&l->mu);
++	if (l->n_nodes < 2 || l->nodes[1].addr[0] == '\0') {
++		pthread_mutex_unlock(&l->mu);
++		json_error(resp, 409, "No hay báscula instalada.");
++		return;
++	}
++	busy = start && ((l->tare.following && l->tare.have && l->tare.st == 1) ||
++			 (l->scale.mode != 0 && !l->scale.done));
++	if (!busy) {
++		l->tare.request = start ? AP_TARE_REQ_START : AP_TARE_REQ_CANCEL;
++		snprintf(l->tare.note, sizeof(l->tare.note), "%s",
++			 start ? "pedido enviado a la báscula" : "cancelación enviada a la báscula");
++	}
++	pthread_mutex_unlock(&l->mu);
++	if (busy) {
++		json_error(resp, 409, "Ya hay un ajuste de cero o un asistente de calibración en curso.");
++		return;
++	}
++	ap_buf_printf(&resp->body, "{\"ok\":true}");
++	json_reply(resp);
++}
++
++/* ---------- «Calibración de la báscula» (E6) ---------- */
++
++static void json_num(struct ap_buf *b, const char *key, double v, const char *fmt, bool comma)
++{
++	ap_buf_printf(b, "%s\"%s\":", comma ? "," : "", key);
++	if (isfinite(v)) {
++		ap_buf_printf(b, fmt, v);
++	} else {
++		ap_buf_printf(b, "null");
++	}
++}
++
++static void scale_get(struct ap_web *w, struct ap_http_resp *resp)
++{
++	static const char *const modes[] = { "", "usuario", "desarrollador", "referencia" };
++	struct ap_live *l = w->live;
++	struct ap_live_scale *s = &l->scale;
++	struct ap_buf *b = &resp->body;
++
++	pthread_mutex_lock(&l->mu);
++	ap_buf_printf(b, "{\"mode\":");
++	ap_buf_json_str(b, s->mode >= 0 && s->mode < 4 ? modes[s->mode] : "");
++	ap_buf_printf(b, ",\"phase\":%d,\"measuring\":%s,\"paused\":%s,\"done\":%s,\"result\":%d,\"title\":",
++		      s->phase, s->measuring ? "true" : "false", s->paused ? "true" : "false",
++		      s->done ? "true" : "false", s->result);
++	ap_buf_json_str(b, s->title);
++	ap_buf_printf(b, ",\"prompt\":");
++	ap_buf_json_str(b, s->prompt);
++	ap_buf_printf(b, ",\"note\":");
++	ap_buf_json_str(b, s->note);
++	ap_buf_printf(b, ",\"windows\":%d,\"need\":%d,\"max_windows\":%d", s->windows, s->need, s->max_windows);
++	json_num(b, "sd_g", s->sd_g, "%.1f", true);
++	json_num(b, "trend_g", s->trend_g, "%.1f", true);
++	json_num(b, "sd_max_g", s->sd_max_g, "%.1f", true);
++	json_num(b, "trend_max_g", s->trend_max_g, "%.1f", true);
++	json_num(b, "live_g", s->live_g, "%.1f", true);
++	json_num(b, "act_r0_uv", s->act_r0, "%.3f", true);
++	json_num(b, "act_k", s->act_k, "%.4f", true);
++	json_num(b, "cand_r0_uv", s->cand_r0, "%.3f", true);
++	json_num(b, "cand_k", s->cand_k, "%.4f", true);
++	json_num(b, "cal_mass_g", s->cal_mass_g, "%.0f", true);
++	json_num(b, "cur_mass_g", s->cur_mass_g, "%.0f", true);
++	ap_buf_printf(b, ",\"cycle\":%d,\"cycles_per_mass\":%d,\"mass_idx\":%d,\"masses_g\":[", s->cur_cycle,
++		      s->cycles_per_mass, s->mass_idx);
++	for (int i = 0; i < s->n_masses && i < 6; i++) {
++		ap_buf_printf(b, "%s%.0f", i ? "," : "", s->masses_g[i]);
++	}
++	ap_buf_printf(b, "],\"rows\":[");
++	for (int i = 0; i < s->n_rows && i < AP_SCALE_ROWS; i++) {
++		const struct ap_scale_row *r = &s->rows[i];
++
++		ap_buf_printf(b, "%s{\"kind\":\"%c\",\"mass_g\":%.0f,\"cycle\":%d,\"cal\":%s", i ? "," : "", r->kind,
++			      r->mass_g, r->cycle, r->cal_mass ? "true" : "false");
++		json_num(b, "zero_g", r->zero_g, "%.1f", true);
++		json_num(b, "load_g", r->load_g, "%.1f", true);
++		json_num(b, "ret_g", r->ret_g, "%.1f", true);
++		json_num(b, "err_g", r->err_g, "%.1f", true);
++		json_num(b, "shift_g", r->shift_g, "%.1f", true);
++		if (r->kind == 'd') { /* Modo Desarrollador only: diagnostics in uV */
++			json_num(b, "zero_uv", r->zero_uv, "%.2f", true);
++			json_num(b, "load_uv", r->load_uv, "%.2f", true);
++			json_num(b, "ret_uv", r->ret_uv, "%.2f", true);
++			json_num(b, "sd_uv", r->sd_uv, "%.2f", true);
++			json_num(b, "trend_uv", r->trend_uv, "%.2f", true);
++			json_num(b, "r0_uv", r->r0_uv, "%.3f", true);
++			json_num(b, "k", r->k, "%.4f", true);
++		}
++		ap_buf_printf(b, ",\"t_load_ms\":%lld}", (long long)r->t_load_ms);
++	}
++	ap_buf_printf(b, "]");
++	json_num(b, "ref_cand_kg", s->ref_cand_kg, "%.3f", true);
++	ap_buf_printf(b, ",\"ref\":{\"have\":%s", s->ref_have ? "true" : "false");
++	json_num(b, "kg", s->ref_have ? s->ref_kg : NAN, "%.3f", true);
++	ap_buf_printf(b, ",\"wall_ms\":%lld", (long long)s->ref_wall_ms);
++	json_num(b, "diff_kg", s->ref_diff_kg, "%.3f", true);
++	ap_buf_printf(b, ",\"alert\":%s,\"placed_hint\":%s", s->ref_alert ? "true" : "false",
++		      s->placed_hint ? "true" : "false");
++	json_num(b, "dev_kg", s->dev_kg, "%.2f", true);
++	json_num(b, "hold_s", s->hold_s, "%.0f", true);
++	ap_buf_printf(b, ",\"provisional\":true}");
++	ap_buf_printf(b, ",\"pending\":%s,\"weight_installed\":%s}", s->cmd[0] ? "true" : "false",
++		      l->n_nodes > 1 && l->nodes[1].addr[0] ? "true" : "false");
++	pthread_mutex_unlock(&l->mu);
++	json_reply(resp);
++}
++
++static void scale_post(struct ap_web *w, const struct ap_http_req *req, struct ap_http_resp *resp)
++{
++	static const char *const ok_actions[] = { "usuario", "desarrollador", "referencia", "next", "verify",
++						  "finish", "save", "retry", "cancel", "close", "dismiss" };
++	struct ap_live *l = w->live;
++	char act[16] = "", num[24] = "", cal[24] = "", list[64] = "";
++	bool known = false, busy;
++
++	(void)ap_http_query(req->body, "action", act, sizeof(act));
++	for (size_t i = 0; i < sizeof(ok_actions) / sizeof(ok_actions[0]); i++) {
++		known |= strcmp(act, ok_actions[i]) == 0;
++	}
++	if (!known) {
++		json_error(resp, 400, "Acción no válida.");
++		return;
++	}
++	(void)ap_http_query(req->body, "mass_g", num, sizeof(num));
++	(void)ap_http_query(req->body, "cal_g", cal, sizeof(cal));
++	(void)ap_http_query(req->body, "masses", list, sizeof(list));
++	pthread_mutex_lock(&l->mu);
++	busy = l->tare.following && (strcmp(act, "usuario") == 0 || strcmp(act, "desarrollador") == 0 ||
++				     strcmp(act, "referencia") == 0);
++	if (!busy) {
++		snprintf(l->scale.cmd, sizeof(l->scale.cmd), "%s", act);
++		l->scale.cmd_mass_g = num[0] ? strtod(num, NULL) : NAN;
++		l->scale.cmd_cal_g = cal[0] ? strtod(cal, NULL) : NAN;
++		snprintf(l->scale.cmd_list, sizeof(l->scale.cmd_list), "%s", list);
++	}
++	pthread_mutex_unlock(&l->mu);
++	if (busy) {
++		json_error(resp, 409, "Espere a que termine «Ajustar cero».");
++		return;
++	}
++	ap_buf_printf(&resp->body, "{\"ok\":true}");
++	json_reply(resp);
++}
++
++static void scale_csv(struct ap_http_resp *resp)
++{
++	FILE *f = fopen(ap_scale_csv_path(), "r");
++	char line[256];
++
++	if (f == NULL) {
++		resp->status = 404;
++		return;
++	}
++	while (fgets(line, sizeof(line), f)) {
++		ap_buf_printf(&resp->body, "%s", line);
++	}
++	fclose(f);
++	resp->status = 200;
++	resp->content_type = "text/csv; charset=utf-8";
++	resp->no_cache = true;
++}
++
+ /* ---------- technician (F8) ---------- */
+ 
+ static void tech_get(struct ap_web *w, const struct ap_http_req *req, struct ap_http_resp *resp)
+@@ -858,6 +1082,12 @@
+ 			tech_logout(w, req, resp);
+ 		} else if (strcmp(req->path, "/api/reset") == 0) {
+ 			reset_post(w, req, resp);
++		} else if (strcmp(req->path, "/api/tare/start") == 0) {
++			tare_post(w, req, resp, true);
++		} else if (strcmp(req->path, "/api/tare/cancel") == 0) {
++			tare_post(w, req, resp, false);
++		} else if (strcmp(req->path, "/api/scale") == 0) {
++			scale_post(w, req, resp);
+ 		} else {
+ 			resp->status = 405;
+ 		}
+@@ -877,6 +1107,12 @@
+ 		wifi_get(w, resp);
+ 	} else if (strcmp(req->path, "/api/tech") == 0) {
+ 		tech_get(w, req, resp);
++	} else if (strcmp(req->path, "/api/tare") == 0) {
++		tare_get(w, resp);
++	} else if (strcmp(req->path, "/api/scale") == 0) {
++		scale_get(w, resp);
++	} else if (strcmp(req->path, "/api/scale/report.csv") == 0) {
++		scale_csv(resp);
+ 	} else if (strcmp(req->path, "/api/metrics") == 0 || strcmp(req->path, "/api/events") == 0) {
+ 		if (!is_tech(w, req)) {
+ 			json_error(resp, 401, "Solo para el técnico: ingrese el PIN.");
+diff -ruN -x build apisens/linux/tests/test_scale.c apisens_e6/linux/tests/test_scale.c
+--- apisens/linux/tests/test_scale.c	1969-12-31 19:00:00.000000000 -0500
++++ apisens_e6/linux/tests/test_scale.c	2026-12-01 04:25:10.000000000 -0500
+@@ -0,0 +1,123 @@
++/* U-12 (E6): steadiness, calibration arithmetic and reference/alerts of the
++ * scale (src/scale.c). Synthetic vectors chosen so the expected result is exact.
++ */
++#include "minitest.h"
++
++#include "apisens/scale.h"
++
++TEST(stab_accepts_quiet_flat)
++{
++	struct ap_stab s;
++	int r = 0;
++
++	CHECK_EQ_INT(ap_stab_init(&s, 5, 3, 9, 2.0, 1.5), 0);
++	/* window 1 noisy (placing the mass), then three quiet windows around 300 */
++	const double w1[] = { 0, 150, 280, 310, 305 };
++
++	for (int i = 0; i < 5; i++) {
++		r = ap_stab_add(&s, w1[i]);
++	}
++	CHECK_EQ_INT(r, AP_STAB_MEASURING);
++	for (int k = 0; k < 15 && r == AP_STAB_MEASURING; k++) {
++		r = ap_stab_add(&s, 300.0 + (k % 2 ? 0.5 : -0.5));
++	}
++	CHECK_EQ_INT(r, AP_STAB_STABLE);
++	CHECK_EQ_INT(s.n_win, 4); /* the noisy window is left out of the last three */
++	CHECK_NEAR(s.value, 300.0, 0.2);
++	CHECK(s.sd_worst <= 2.0);
++}
++
++TEST(stab_rejects_drift_and_gives_up)
++{
++	struct ap_stab s;
++	int r = 0;
++
++	CHECK_EQ_INT(ap_stab_init(&s, 5, 3, 6, 2.0, 1.5), 0);
++	/* quiet inside each window but sliding 1 unit per sample: trend 10 per 2 windows */
++	for (int i = 0; i < 30 && r == AP_STAB_MEASURING; i++) {
++		r = ap_stab_add(&s, i * 1.0);
++	}
++	CHECK_EQ_INT(r, AP_STAB_GAVE_UP);
++	CHECK_EQ_INT(s.n_win, 6);
++	CHECK(s.trend > 1.5);
++	CHECK(isnan(s.value));
++}
++
++TEST(stab_ignores_invalid_and_bad_params)
++{
++	struct ap_stab s;
++
++	CHECK_EQ_INT(ap_stab_init(&s, 1, 3, 9, 2.0, 1.5), -1);
++	CHECK_EQ_INT(ap_stab_init(&s, 5, 3, 2, 2.0, 1.5), -1);
++	CHECK_EQ_INT(ap_stab_init(&s, 5, 3, 9, 0, 1.5), -1);
++	CHECK_EQ_INT(ap_stab_init(&s, 5, 3, 9, 2.0, 1.5), 0);
++	CHECK_EQ_INT(ap_stab_add(&s, NAN), AP_STAB_MEASURING);
++	CHECK_EQ_INT(s.n_buf, 0); /* a missing reading is not a sample */
++}
++
++TEST(calibration_round_trip)
++{
++	double k, kg;
++
++	/* r0 = -26, 0.806 kg reads 243 uV: k = 269 / 0.806 */
++	CHECK(ap_scale_factor(-26.0, 243.0, 0.806, &k));
++	CHECK_NEAR(k, 269.0 / 0.806, 1e-9);
++	CHECK(ap_scale_mass(-26.0, k, -26.0 + 0.546 * k, &kg));
++	CHECK_NEAR(kg, 0.546, 1e-12);
++	CHECK(!ap_scale_factor(-26.0, -26.0, 0.806, &k)); /* nothing on the platform */
++	CHECK(!ap_scale_factor(-26.0, 243.0, 0.0, &k));
++	CHECK(!ap_scale_mass(0, 0, 1, &kg));
++}
++
++static const struct ap_ref_params P = { .dev_kg = 0.5, .hold_s = 60, .rearm = 0.8,
++					.place_kg = 0.5, .place_hold_s = 20 };
++
++TEST(placed_hint_once)
++{
++	struct ap_refmon m;
++
++	ap_refmon_init(&m);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 0, 0.0), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 10, 0.8), AP_REF_NONE);   /* just placed */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 25, 0.81), AP_REF_NONE);  /* 15 s: not yet */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 31, 0.80), AP_REF_PLACED); /* sustained 21 s */
++	CHECK(m.placed_shown);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 40, 0.0), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 41, 0.8), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 90, 0.8), AP_REF_NONE);   /* only once */
++}
++
++TEST(alert_add_and_remove_with_rearm)
++{
++	struct ap_refmon m;
++
++	ap_refmon_init(&m);
++	ap_refmon_set_ref(&m, 0.806);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 0, 0.81), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 5, 1.352), AP_REF_NONE);   /* +0.546 kg added */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 40, 1.35), AP_REF_NONE);   /* 35 s */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 66, 1.35), AP_REF_RAISED); /* 61 s */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 70, 1.35), AP_REF_NONE);   /* one alert per event */
++	CHECK_NEAR(m.ref_kg, 0.806, 1e-12);                           /* reference kept */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 80, 0.81), AP_REF_CLEARED);
++	/* a short excursion (less than hold_s) does not alert */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 90, 0.0), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 120, 0.8), AP_REF_NONE);
++	/* removal sustained: alert */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 130, 0.0), AP_REF_NONE);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 191, 0.0), AP_REF_RAISED);
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 200, 0.35), AP_REF_NONE);  /* 0.456 > 0.4: still out */
++	CHECK_EQ_INT(ap_refmon_step(&m, &P, 205, 0.5), AP_REF_CLEARED); /* 0.306 <= 0.4 */
++}
++
++int main(void)
++{
++	printf("U-12 scale (calibracion y referencia)\n");
++	RUN(stab_accepts_quiet_flat);
++	RUN(stab_rejects_drift_and_gives_up);
++	RUN(stab_ignores_invalid_and_bad_params);
++	RUN(calibration_round_trip);
++	RUN(placed_hint_once);
++	RUN(alert_add_and_remove_with_rearm);
++	return MT_REPORT("U-12");
++}
+diff -ruN -x build apisens/linux/tests/test_web.c apisens_e6/linux/tests/test_web.c
+--- apisens/linux/tests/test_web.c	2026-11-27 17:23:28.000000000 -0500
++++ apisens_e6/linux/tests/test_web.c	2026-12-01 04:29:34.000000000 -0500
+@@ -213,6 +213,47 @@
+ 	live.reset = false;
+ }
+ 
++/* E6: defined in apisensd.c, which this test does not link */
++const char *ap_scale_csv_path(void)
++{
++	return "/nonexistent/precision.csv";
++}
++
++/* E5 «Ajustar cero»: the web only leaves a request for the poll loop */
++TEST(tare_request)
++{
++	struct ap_http_resp r;
++
++	live.tare.request = AP_TARE_REQ_NONE;
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=VACIA", &r), 409); /* no scale */
++	ap_buf_free(&r.body);
++	live.n_nodes = 2;
++	snprintf(live.nodes[1].addr, sizeof(live.nodes[1].addr), "fd00::1");
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\n", &r), 400); /* not confirmed */
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT(call("GET /api/tare/start HTTP/1.1\r\n\r\n", &r), 404); /* never by GET */
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_NONE);
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=vacia", &r), 200);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_START);
++	CHECK_EQ_INT(call("GET /api/tare HTTP/1.1\r\n\r\n", &r), 200);
++	CHECK(strstr(r.body.data, "\"pending\":\"start\"") != NULL);
++	ap_buf_free(&r.body);
++	live.tare.request = AP_TARE_REQ_NONE;
++	live.tare.following = true;
++	live.tare.have = true;
++	live.tare.st = 1; /* measuring: a second start is refused, cancel is taken */
++	CHECK_EQ_INT(call("POST /api/tare/start HTTP/1.1\r\n\r\nconfirm=VACIA", &r), 409);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT(call("POST /api/tare/cancel HTTP/1.1\r\n\r\n", &r), 200);
++	ap_buf_free(&r.body);
++	CHECK_EQ_INT((int)live.tare.request, (int)AP_TARE_REQ_CANCEL);
++	memset(&live.tare, 0, sizeof(live.tare));
++	live.nodes[1].addr[0] = '\0';
++	live.n_nodes = 0;
++}
++
+ int main(void)
+ {
+ 	int rc;
+@@ -248,6 +289,7 @@
+ 	RUN(alerts_only);
+ 	RUN(wifi_key_request);
+ 	RUN(factory_reset_request);
++	RUN(tare_request);
+ 	rc = MT_REPORT("U-10");
+ 	ap_store_close(web.db);
+ 	unlink(db);
+diff -ruN -x build apisens/linux/web/app.js apisens_e6/linux/web/app.js
+--- apisens/linux/web/app.js	2026-11-27 17:29:23.000000000 -0500
++++ apisens_e6/linux/web/app.js	2026-12-01 04:54:56.000000000 -0500
+@@ -58,7 +58,7 @@
+       f("when").textContent = "El sensor no contesta.";
+       silent.push(WHAT[n.kind]);
+     } else if (!has) {
+-      f("when").textContent = n.kind === "weight" ? "Todavía sin medición (la báscula necesita calibración)."
++      f("when").textContent = n.kind === "weight" ? "Falta un dato válido de la báscula."
+         : "Todavía sin medición.";
+       waiting.push(OF[n.kind]);
+     } else {
+@@ -201,6 +201,297 @@
+   $("#reopen").hidden = false;
+   $("#reopen").scrollIntoView({ behavior: "smooth" });
+ });
++// «Calibración de la báscula», paso 1 (E5): «Ajustar cero». The page only
++// asks; apisensd sends it to the weight node over CoAPS (PUT /cal/zero) and the
++// node checks the readings are steady (noise and trend over 10 s windows)
++// before saving the new tare. The factor k is never changed here.
++const ZERO_FAST_MS = 2000;
++let zeroTimer = null, zeroAsked = false;
++
++function grams(uv, k) {
++  return uv != null && k ? Math.abs(uv / k) * 1000 : null;
++}
++function zeroShow(part) {
++  for (const id of ["zero-idle", "zero-ask", "zero-run"]) $(`#${id}`).hidden = id !== part;
++}
++async function zeroPost(path, body) {
++  const r = await fetch(path, {
++    method: "POST", cache: "no-store",
++    headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body || "",
++  });
++  const j = await r.json().catch(() => ({}));
++  if (!r.ok) throw new Error(j.error || `Error ${r.status}`);
++  return j;
++}
++function renderZero(t) {
++  $("#scale").hidden = !t.weight_installed;
++  const running = t.pending === "start" || t.following;
++  const res = $("#zero-result");
++  if (running) {
++    zeroShow("zero-run");
++    const sd = grams(t.sd_uv, t.k_uv_per_kg), tr = grams(t.trend_uv, t.k_uv_per_kg);
++    const sdx = grams(t.sd_max_uv, t.k_uv_per_kg), trx = grams(t.trend_max_uv, t.k_uv_per_kg);
++    $("#zero-prog").max = t.max || 9;
++    $("#zero-prog").value = t.windows || 0;
++    let d;
++    if (t.pending === "start" || !t.have || t.state !== "measuring") d = "Enviando el pedido a la báscula…";
++    else if (t.windows < t.need) d = `Midiendo: ${t.windows * 10} s de al menos ${t.need * 10} s.`;
++    else d = `Esperando que se quede quieta: fluctuación ${sd.toFixed(0)} g (máx. ${sdx.toFixed(0)}), ` +
++      `deriva ${tr.toFixed(0)} g (máx. ${trx.toFixed(0)}). ${t.windows * 10} s de ${t.max * 10} s.`;
++    if (t.unconfirmed) d = "Se perdió la comunicación con la báscula. Al reconectar se confirma qué cero quedó.";
++    $("#zero-detail").textContent = d;
++    res.textContent = "";
++    return;
++  }
++  zeroShow(zeroAsked ? "zero-ask" : "zero-idle");
++  // Only a job followed during this visit shows its result (not one from before)
++  if (!zeroTimer || !t.have) return;
++  const k = t.k_uv_per_kg;
++  if (t.state === "saved") {
++    const moved = t.new_uv != null && t.prev_uv != null && k ? ((t.new_uv - t.prev_uv) / k) * 1000 : null;
++    res.textContent = "Cero ajustado y guardado en la báscula" +
++      (moved != null ? ` (se corrigió ${moved >= 0 ? "+" : ""}${moved.toFixed(0)} g).` : ".");
++    res.className = "ok-text";
++  } else if (t.state === "unstable") {
++    res.textContent = "La lectura no se quedó quieta: se conservó el cero anterior. Revise que nada toque la plataforma e intente de nuevo.";
++    res.className = "warn-text";
++  } else if (t.state === "cancelled") {
++    res.textContent = "Ajuste cancelado: se conservó el cero anterior.";
++    res.className = "";
++  } else if (t.state === "failed") {
++    res.textContent = "La báscula no pudo medir o guardar: se conservó el cero anterior.";
++    res.className = "warn-text";
++  }
++  zeroStop();
++}
++async function zeroRefresh() {
++  try { renderZero(await getJSON("api/tare")); } catch (e) { /* the status line already says it */ }
++}
++function zeroFast() {
++  if (!zeroTimer) zeroTimer = setInterval(zeroRefresh, ZERO_FAST_MS);
++}
++function zeroStop() {
++  if (zeroTimer) { clearInterval(zeroTimer); zeroTimer = null; }
++  zeroAsked = false;
++}
++$("#zero-btn").addEventListener("click", () => { zeroAsked = true; $("#zero-result").textContent = ""; zeroShow("zero-ask"); });
++$("#zero-no").addEventListener("click", () => { zeroAsked = false; zeroShow("zero-idle"); });
++$("#zero-yes").addEventListener("click", async () => {
++  try {
++    await zeroPost("api/tare/start", "confirm=VACIA");
++    zeroShow("zero-run");
++    $("#zero-detail").textContent = "Enviando el pedido a la báscula…";
++    zeroFast();
++  } catch (e) {
++    $("#zero-result").textContent = e.message;
++    zeroShow("zero-idle");
++  }
++});
++$("#zero-cancel").addEventListener("click", async () => {
++  try { await zeroPost("api/tare/cancel"); } catch (e) { $("#zero-result").textContent = e.message; }
++});
++zeroRefresh().then(() => { if (!$("#zero-run").hidden) zeroFast(); });
++setInterval(() => { if (!zeroTimer) zeroRefresh().then(() => { if (!$("#zero-run").hidden) zeroFast(); }); }, POLL_MS);
++
++// «Calibración de la báscula» (E6): Modo Usuario, Modo Desarrollador and the
++// hive's reference. The wizards run in apisensd (so a reload or a second phone
++// sees the same step); the page shows GET api/scale and sends POST api/scale.
++const ASK = new Set([1, 6, 8, 10, 14, 16, 18, 20]);
++const P = { INPUT: 3, VERIFY: 5, REVIEW: 12, SAVING: 13, R_REVIEW: 22, PAUSED: 23, DONE: 24 };
++let scaleTimer = null, lastScale = null;
++
++function f1(v, d = 1) { return v == null ? "—" : Number(v).toFixed(d); }
++async function scalePost(action, extra) {
++  const body = new URLSearchParams(Object.assign({ action }, extra || {}));
++  const r = await fetch("api/scale", { method: "POST", cache: "no-store", body });
++  const j = await r.json().catch(() => ({}));
++  if (!r.ok) throw new Error(j.error || `Error ${r.status}`);
++  setTimeout(scaleRefresh, 400);
++  setTimeout(scaleRefresh, 1500);
++}
++function btn(text, action, primary, extra) {
++  const b = document.createElement("button");
++  b.textContent = text;
++  if (primary) b.className = "primary";
++  b.addEventListener("click", () => {
++    let body;
++    try { body = typeof extra === "function" ? extra() : extra; } catch (e) { $("#wiz-note").textContent = e.message; return; }
++    scalePost(action, body).catch((e) => { $("#wiz-note").textContent = e.message; });
++  });
++  return b;
++}
++function table(head, rows) {
++  const t = document.createElement("table");
++  t.className = "grid-table";
++  const tr = document.createElement("tr");
++  for (const h of head) tr.append(Object.assign(document.createElement("th"), { textContent: h }));
++  t.append(tr);
++  for (const r of rows) {
++    const x = document.createElement("tr");
++    for (const v of r) x.append(Object.assign(document.createElement("td"), { textContent: v }));
++    t.append(x);
++  }
++  return t;
++}
++function devStats(rows) {
++  const by = new Map();
++  for (const r of rows.filter((r) => r.kind === "d")) {
++    if (!by.has(r.mass_g)) by.set(r.mass_g, []);
++    by.get(r.mass_g).push(r);
++  }
++  const out = [];
++  let zmin = Infinity, zmax = -Infinity, worst = 0;
++  for (const [m, rs] of by) {
++    const loads = rs.map((r) => r.load_g), errs = rs.map((r) => Math.abs(r.err_g));
++    const mean = loads.reduce((a, b) => a + b, 0) / loads.length;
++    const sd = Math.sqrt(loads.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, loads.length - 1));
++    for (const r of rs) { zmin = Math.min(zmin, r.zero_g, r.ret_g); zmax = Math.max(zmax, r.zero_g, r.ret_g); }
++    worst = Math.max(worst, ...errs);
++    out.push([`${m} g${rs[0].cal ? " (calibración)" : ""}`, String(rs.length), f1(mean),
++      f1(errs.reduce((a, b) => a + b, 0) / errs.length), f1(Math.max(...errs)), f1(sd)]);
++  }
++  return { table: out, drift: isFinite(zmax) ? zmax - zmin : null, worst };
++}
++function renderRef(s) {
++  const panel = $("#ref-panel");
++  panel.hidden = !s.weight_installed;
++  const r = s.ref;
++  $("#placed-hint").hidden = !r.placed_hint;
++  const busy = s.mode && !s.done;
++  $("#ref-btn").disabled = !!busy;
++  const line = $("#ref-line");
++  if (r.have) {
++    const diff = r.diff_kg == null ? "falta un dato válido" : `${r.diff_kg >= 0 ? "+" : ""}${r.diff_kg.toFixed(2)} kg`;
++    $("#ref-text").textContent = `Referencia: ${r.kg.toFixed(2)} kg (desde ${fmtDay(r.wall_ms)}). Diferencia actual: ${diff}. ` +
++      `Aviso si cambia más de ${f1(r.dev_kg, 2)} kg durante ${f1(r.hold_s, 0)} s (umbral provisional).`;
++    line.hidden = false;
++    line.textContent = `Referencia ${r.kg.toFixed(2)} kg · diferencia ${diff}`;
++  } else {
++    $("#ref-text").textContent = "Todavía no hay una referencia: las alertas de peso empiezan cuando la establezca.";
++    line.hidden = true;
++  }
++}
++// Bench history (E3, I-02, 30 nov 2026, same masses): to compare a new run
++const HIST = {
++  546: { mean: 532.2, abs: 13.8, max: 20.8 },
++  687: { mean: 665.2, abs: 21.8, max: 25.0 },
++  806: { mean: 773.2, abs: 32.8, max: 36.0 },
++};
++function histText(m) {
++  const h = HIST[Math.round(m)];
++  return h ? `${f1(h.mean)} g (error medio ${f1(h.abs)} g)` : "—";
++}
++function massOk(v) {
++  const g = Number(v);
++  return v !== "" && isFinite(g) && g > 0 && g <= 12000;
++}
++function renderWizard(s) {
++  const active = !!s.mode;
++  const dev = s.mode === "desarrollador";
++  $("#wiz").hidden = !active;
++  $("#wiz-start").hidden = active || !$("#dev-setup").hidden;
++  if (!active) return;
++  $("#dev-setup").hidden = true;
++  $("#wiz-title").textContent = s.title;
++  $("#wiz-prompt").textContent = s.prompt;
++  $("#wiz-note").textContent = s.note || "";
++  $("#wiz-meas").hidden = !s.measuring;
++  if (s.measuring) {
++    $("#wiz-prog").max = s.max_windows || 9;
++    $("#wiz-prog").value = s.windows || 0;
++    // Modo Usuario: grams only; the noise/drift figures stay internal
++    $("#wiz-detail").textContent = !dev ? `Peso actual: ${f1(s.live_g, 0)} g.`
++      : `Peso actual ${f1(s.live_g, 0)} g · variación de la señal ${f1(s.sd_g)} g (máx. ${f1(s.sd_max_g)} g) · ` +
++        `deriva ${f1(s.trend_g)} g (máx. ${f1(s.trend_max_g)} g) · ventana ${s.windows} de ${s.max_windows}`;
++  }
++  const input = $("#wiz-input"), mass = $("#wiz-mass");
++  const showInput = s.phase === P.INPUT || s.phase === P.VERIFY;
++  if (showInput && input.hidden) mass.value = ""; // the user types the mass every time
++  input.hidden = !showInput;
++  const sum = $("#wiz-summary");
++  sum.replaceChildren();
++  if (s.mode === "usuario") {
++    const rows = s.rows.filter((r) => r.kind === "c" || r.kind === "v");
++    if (rows.length) {
++      sum.append(table(["Uso", "Peso conocido (g)", "Peso medido (g)", "Diferencia (g)", "Cero al retirar (g)", "Histórico de banco"],
++        rows.map((r) => r.kind === "c"
++          ? ["Calibración (calcula el factor)", f1(r.mass_g, 0), `${f1(r.load_g)} antes de calibrar`, f1(r.err_g), "—", histText(r.mass_g)]
++          : [`Comprobación, ciclo ${r.cycle}`, f1(r.mass_g, 0), f1(r.load_g), f1(r.err_g), f1(r.shift_g), histText(r.mass_g)])));
++    }
++  }
++  if (dev) {
++    const d = s.rows.filter((r) => r.kind === "d");
++    if (d.length) {
++      sum.append(table(["Masa (g)", "Ciclo", "Cero (µV)", "Carga (µV)", "Retorno (µV)", "Tara (µV)", "Factor (µV/kg)",
++        "Variación señal (µV)", "Deriva (µV)", "Peso medido (g)", "Error (g)", "Retorno a cero (g)"],
++        d.map((r) => [`${f1(r.mass_g, 0)}${r.cal ? " *" : ""}`, String(r.cycle), f1(r.zero_uv, 2), f1(r.load_uv, 2),
++          f1(r.ret_uv, 2), f1(r.r0_uv, 2), f1(r.k, 3), f1(r.sd_uv, 2), f1(r.trend_uv, 2), f1(r.load_g), f1(r.err_g), f1(r.shift_g)])));
++      const st = devStats(s.rows);
++      sum.append(table(["Masa", "Ciclos", "Promedio (g)", "Error abs. medio (g)", "Error abs. máx. (g)", "Dispersión (g)", "Histórico de banco"],
++        st.table.map((row, i) => row.concat([histText([...new Set(d.map((r) => r.mass_g))][i])]))));
++      sum.append(Object.assign(document.createElement("p"), {
++        textContent: `Deriva del cero durante la serie: ${f1(st.drift)} g. Peor error: ${f1(st.worst)} g. * masa usada para calibrar.`,
++      }));
++    }
++  }
++  const b = $("#wiz-buttons");
++  b.replaceChildren();
++  const withMass = (action) => () => {
++    if (!massOk(mass.value)) throw new Error("Escribe un peso conocido entre 1 y 12000 g.");
++    return { mass_g: mass.value };
++  };
++  if (ASK.has(s.phase)) b.append(btn("Continuar", "next", true));
++  if (s.phase === P.INPUT) b.append(btn("Continuar", "next", true, withMass("next")));
++  if (s.phase === P.VERIFY) {
++    b.append(btn("Guardar calibración", "finish", true));
++    b.append(btn("Comprobar con otra masa", "verify", false, withMass("verify")));
++  }
++  if (s.phase === P.REVIEW) b.append(btn("Guardar", "save", true));
++  if (s.phase === P.R_REVIEW) b.append(btn("Guardar referencia", "save", true));
++  if (s.phase === P.PAUSED) b.append(btn("Intentar de nuevo", "retry", true));
++  if (s.phase === P.DONE) {
++    if (dev && s.rows.some((r) => r.kind === "d")) {
++      const a = Object.assign(document.createElement("a"), { href: "api/scale/report.csv", className: "button", textContent: "Descargar CSV" });
++      a.download = "apisens_precision.csv";
++      b.append(a);
++    }
++    b.append(btn("Cerrar", "close", false));
++  } else if (s.phase !== P.SAVING) {
++    b.append(btn("Cancelar", "cancel", false));
++  }
++}
++async function scaleRefresh() {
++  try {
++    const s = await getJSON("api/scale");
++    lastScale = s;
++    renderRef(s);
++    renderWizard(s);
++    const fast = s.mode && !s.done;
++    if (fast && !scaleTimer) scaleTimer = setInterval(scaleRefresh, 2000);
++    if (!fast && scaleTimer) { clearInterval(scaleTimer); scaleTimer = null; }
++  } catch (e) { /* the status line says it */ }
++}
++$("#user-btn").addEventListener("click", () => scalePost("usuario").catch((e) => { $("#zero-result").textContent = e.message; }));
++$("#dev-btn").addEventListener("click", () => { $("#dev-setup").hidden = false; $("#wiz-start").hidden = true; });
++$("#dev-back").addEventListener("click", () => { $("#dev-setup").hidden = true; $("#wiz-start").hidden = false; });
++$("#dev-go").addEventListener("click", () => {
++  const ms = $("#dev-masses").value.split(/[,; ]+/).filter((x) => x !== "");
++  if (!ms.length || !ms.every(massOk) || ($("#dev-cal").value !== "" && !massOk($("#dev-cal").value))) {
++    $("#zero-result").textContent = "Escribe pesos conocidos entre 1 y 12000 g, separados por comas.";
++    return;
++  }
++  scalePost("desarrollador", { masses: $("#dev-masses").value, cal_g: $("#dev-cal").value })
++    .then(() => { $("#dev-setup").hidden = true; })
++    .catch((e) => { $("#zero-result").textContent = e.message; });
++});
++$("#ref-btn").addEventListener("click", () => {
++  scalePost("referencia").then(() => $("#scale").scrollIntoView({ behavior: "smooth" }))
++    .catch((e) => { $("#ref-text").textContent = e.message; });
++});
++$("#placed-later").addEventListener("click", () => scalePost("dismiss").catch(() => {}));
++scaleRefresh();
++setInterval(() => { if (!scaleTimer) scaleRefresh(); }, POLL_MS);
++
+ getJSON("api/wifi").then((w) => {
+   for (const e of document.querySelectorAll(".ssid")) e.textContent = w.ssid;
+ }).catch(() => {});
+diff -ruN -x build apisens/linux/web/index.html apisens_e6/linux/web/index.html
+--- apisens/linux/web/index.html	2026-11-27 17:27:42.000000000 -0500
++++ apisens_e6/linux/web/index.html	2026-12-01 04:54:56.000000000 -0500
+@@ -5,7 +5,7 @@
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <meta name="color-scheme" content="light dark">
+ <title>ApiSens · Mi colmena</title>
+-<link rel="stylesheet" href="style.css">
++<link rel="stylesheet" href="style.css?v=e6b">
+ <link rel="manifest" href="manifest.webmanifest">
+ <link rel="icon" href="icon.svg" type="image/svg+xml">
+ <link rel="apple-touch-icon" href="icon.svg">
+@@ -38,9 +38,61 @@
+       <h2>Peso de la colmena</h2>
+       <p class="value"><span data-f="value">—</span> <span class="unit">kg</span></p>
+       <p class="meta" data-f="when"></p>
++      <p class="meta" id="ref-line" hidden></p>
+     </article>
+   </section>
+ 
++  <!-- E6: monitoreo con referencia de la colmena -->
++  <section class="panel" id="ref-panel" hidden>
++    <h2>Referencia de la colmena</h2>
++    <div id="placed-hint" class="summary ok" hidden>
++      <p class="big">Colmena colocada</p>
++      <p>Se detectó un aumento de peso sostenido. Cuando termine de acomodarla, use «Establecer nueva referencia».</p>
++      <div class="actions"><button id="placed-later">Más tarde</button></div>
++    </div>
++    <p id="ref-text" class="muted">Todavía no hay una referencia: las alertas de peso empiezan cuando la establezca.</p>
++    <div class="actions"><button id="ref-btn" class="primary">Establecer nueva referencia</button></div>
++  </section>
++
++  <!-- «Calibración de la báscula»: ajustar el cero (E5), Modo Usuario y Modo Desarrollador (E6) -->
++  <section class="panel" id="scale" hidden>
++    <h2>Calibración de la báscula</h2>
++    <p class="muted" id="zero-intro">Si la báscula vacía no marca 0, ajuste el cero. El factor de calibración no cambia.</p>
++    <div class="actions" id="zero-idle"><button id="zero-btn" class="primary">Ajustar cero</button></div>
++    <div id="zero-ask" hidden>
++      <p><strong>¿La plataforma está vacía?</strong> Retire todo lo que tenga encima y no la toque durante el ajuste (de 30 s a 1 min y medio).</p>
++      <div class="actions"><button id="zero-yes" class="primary">Sí, está vacía</button> <button id="zero-no">No, cancelar</button></div>
++    </div>
++    <div id="zero-run" hidden aria-live="polite">
++      <p id="zero-title"><strong>Ajustando el cero…</strong></p>
++      <progress id="zero-prog" max="9" value="0"></progress>
++      <p class="muted" id="zero-detail"></p>
++      <div class="actions"><button id="zero-cancel">Cancelar</button></div>
++    </div>
++    <p id="zero-result" aria-live="polite"></p>
++    <div class="actions" id="wiz-start">
++      <button id="user-btn">Modo Usuario: calibrar</button>
++      <button id="dev-btn">Modo Desarrollador: prueba de precisión</button>
++    </div>
++    <div id="dev-setup" hidden>
++      <p><label>Pesos conocidos (g), separados por comas: <input id="dev-masses" value="" placeholder="ej. 546, 687, 806" size="18"></label></p>
++      <p><label>Peso conocido usado para calibrar (g), opcional: <input id="dev-cal" type="number" value="" min="1" max="12000" step="1" style="width:6em"></label></p>
++      <div class="actions"><button id="dev-go" class="primary">Iniciar (5 ciclos por masa)</button> <button id="dev-back">Volver</button></div>
++    </div>
++    <div id="wiz" hidden aria-live="polite">
++      <p class="big" id="wiz-title"></p>
++      <p id="wiz-prompt"></p>
++      <div id="wiz-meas" hidden>
++        <progress id="wiz-prog" max="9" value="0"></progress>
++        <p class="muted" id="wiz-detail"></p>
++      </div>
++      <p id="wiz-input" hidden><label>Peso conocido (g): <input id="wiz-mass" type="number" min="1" max="12000" step="1" style="width:7em"></label></p>
++      <p class="warn-text" id="wiz-note"></p>
++      <div id="wiz-summary"></div>
++      <div class="actions" id="wiz-buttons"></div>
++    </div>
++  </section>
++
+   <section class="panel">
+     <div class="panel-head">
+       <h2>Cómo ha cambiado</h2>
+@@ -74,6 +126,6 @@
+   <p class="links"><a class="button" href="setup.html">Ajustes</a> <a class="button" href="#" id="show-tip">Cómo volver a esta página</a></p>
+   <p class="muted">ApiSens funciona sin Internet. <a href="equipo.html" class="quiet">Soporte técnico</a></p>
+ </footer>
+-<script src="app.js"></script>
++<script src="app.js?v=e6b"></script>
+ </body>
+ </html>
+diff -ruN -x build apisens/linux/web/style.css apisens_e6/linux/web/style.css
+--- apisens/linux/web/style.css	2026-11-27 17:23:20.000000000 -0500
++++ apisens_e6/linux/web/style.css	2026-12-01 04:31:43.000000000 -0500
+@@ -144,3 +144,14 @@
+ .step.danger { border-color: var(--bad); }
+ .step ul, .step ol { margin: 8px 0; padding-left: 22px; }
+ button.primary.bad { background: var(--bad); border-color: var(--bad); }
++
++/* «Ajustar cero» (E5) */
++#zero-prog { width: 100%; height: 10px; }
++.ok-text { color: var(--ok); font-weight: 600; }
++.warn-text { color: var(--bad); font-weight: 600; }
++[hidden] { display: none !important; }
++/* E6: asistentes de calibración */
++.grid-table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: .9rem; }
++.grid-table th, .grid-table td { border-bottom: 1px solid var(--line, #ddd); padding: 4px 6px; text-align: right; }
++.grid-table th:first-child, .grid-table td:first-child { text-align: left; }
++#wiz-prog { width: 100%; height: 10px; }

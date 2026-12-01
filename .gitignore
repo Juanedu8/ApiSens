@@ -1,0 +1,25 @@
+# No subir claves ni contraseñas reales
+**/secrets.conf
+.env
+**/.env
+*.pem
+*.key
+id_rsa
+id_ed25519
+
+# Estos archivos generados también contienen la clave de secrets.conf.
+# Se conservan dentro del ZIP original, pero no se deben subir a GitHub.
+firmware/node_weight/build/app/libapp.a
+firmware/node_weight/build/CMakeFiles/app.dir/src/coaps_client.c.obj
+firmware/node_weight/build/CMakeFiles/app.dir/src/main.c.obj
+firmware/node_weight/build/zephyr/.config
+firmware/node_weight/build/zephyr/.config-trace.json
+firmware/node_weight/build/zephyr/.config-trace.pickle
+firmware/node_weight/build/zephyr/include/generated/zephyr/autoconf.h
+firmware/node_weight/build/zephyr/zephyr.bin
+firmware/node_weight/build/zephyr/zephyr.elf
+firmware/node_weight/build/zephyr/zephyr_pre0.elf
+
+# Archivos creados por el sistema operativo
+.DS_Store
+Thumbs.db

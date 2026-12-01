@@ -1,0 +1,15 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+    hx711_io {
+        compatible = "gpio-leds";
+
+        dout: hx711_dout {
+            gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+        };
+
+        sck: hx711_sck {
+            gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
+        };
+    };
+};
