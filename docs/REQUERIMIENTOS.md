@@ -1,9 +1,9 @@
 # Análisis de requerimientos
 
-Estos son los requerimientos que tomamos para presentar ApiSens. La forma de comprobarlos aparece en la [matriz de verificación](MATRIZ_VERIFICACION.md).
+Estos son los requerimientos que tomamos para presentar ApiSens. La forma de comprobarlos aparece en la [matriz de verificación](MATRIZ_VERIFICACION_ApiSens.md).
 
 | ID | Requerimiento | Cómo se comprueba |
-| --- | --- | --- |
+|---|---|---|
 | R1 | El sistema debe medir temperatura y peso. | Lecturas con los sensores y comparación con una referencia. |
 | R2 | La Raspberry Pi debe comunicarse con al menos una ESP32-C6. | Consultar una lectura desde la Raspberry. |
 | R3 | Linux debe recibir y guardar las mediciones. | Consultar el historial o la base de datos después de tomar lecturas. |
@@ -13,4 +13,3 @@ Estos son los requerimientos que tomamos para presentar ApiSens. La forma de com
 | R7 | El servicio debe arrancar al encender la Raspberry. | Reiniciar la Raspberry y comprobar el inicio del servicio. |
 | R8 | Se deben poder revisar recursos de Linux como CPU, RAM y conexiones. | Consultar las métricas desde el sistema. |
 | R9 | Los componentes deben quedar protegidos en una carcasa de prototipo. | Inspección del montaje final y fotografías. |
-
